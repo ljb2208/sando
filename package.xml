@@ -34,6 +34,7 @@
   <depend>geometry_msgs</depend>
   <exec_depend>geographic_msgs</exec_depend>  <!-- waypoint_follower.py -->
   <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>  <!-- static_transform_publisher (onboard_sando state_odom_topic) -->
   <depend>decomp_rviz_plugins</depend>
   <depend>decomp_test_node</depend>
   <depend>std_srvs</depend>

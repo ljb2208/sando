@@ -544,6 +544,18 @@ def generate_launch_description():
                     remappings=[("odom", state_odom_topic)],
                 )
             )
+            # SANDO plans and draws in "map"; the AutoRally state estimator publishes in "odom"
+            # (odom -> base_link on TF). Both are ENU about the same origin (/local_origin, which
+            # waypoint_follower also uses), so they are the same frame
+            nodes_to_start.append(
+                Node(
+                    package="tf2_ros",
+                    executable="static_transform_publisher",
+                    name="map_to_odom",
+                    namespace=namespace,
+                    arguments=["--frame-id", "map", "--child-frame-id", "odom"],
+                )
+            )
         elif use_hardware and use_onboard_localization:
             nodes_to_start.append(odom_to_global_state_node)
         elif use_hardware:
