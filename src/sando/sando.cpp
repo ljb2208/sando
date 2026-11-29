@@ -1819,8 +1819,10 @@ void SANDO::processBackoutRequest(double current_time) {
   // narrow lane), so a sample blocked at the start may stay blocked: a pose counts as free when no
   // other sample is blocked, i.e. the move takes no part of the vehicle into an obstacle it was not
   // already touching. Blocked means a mapped obstacle (with its margin) or outside the map, as for
-  // the forward plans (the voxel map does not keep observed free space).
-  const double len = par_.ackermann_footprint[0], wid = par_.ackermann_footprint[1];
+  // the forward plans (the voxel map does not keep observed free space). The footprint is grown by
+  // ackermann_backout_clearance on every side: the map's own margin can be as small as a cell.
+  const double clr = std::max(0.0, par_.ackermann_backout_clearance);
+  const double len = par_.ackermann_footprint[0] + 2.0 * clr, wid = par_.ackermann_footprint[1] + 2.0 * clr;
   const int nu = std::max(2, static_cast<int>(std::ceil(len / map.res)) + 1);
   const int nv = std::max(2, static_cast<int>(std::ceil(wid / map.res)) + 1);
   std::vector<std::pair<double, double>> samples;

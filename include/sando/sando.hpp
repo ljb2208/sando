@@ -324,8 +324,8 @@ class SANDO {
   int getDroneStatus() const { return drone_status_; }
 
   /** @brief Ackermann: ask for a back-out move (thread safe; done at the next replan): reverse
-   *  `distance` metres (or half that), straight or along an arc, clear of mapped obstacles, at
-   *  most ackermann_backout_speed. For a vehicle stuck in front of something the map does not
+   *  `distance` metres (or half that), straight or along an arc, at least
+   *  ackermann_backout_clearance from mapped obstacles, at most ackermann_backout_speed. For a vehicle stuck in front of something the map does not
    *  show. distance <= 0 cancels a running back-out (the vehicle stops). */
   void requestBackout(double distance);
 

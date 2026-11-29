@@ -373,6 +373,33 @@ When the rover is stopped or slow and a tracked obstacle is predicted to come wi
 drives a short escape move (a 1.5 m or 3 m arc, forward or reverse, footprint-checked against the
 map) chosen for the largest predicted clearance, then resumes planning (`ackermann_evasion_enabled`).
 
+**Back-out.** A `std_msgs/Float64` on `backout_request` (metres; 0 cancels) reverses the rover
+straight or along an arc (the full distance, else half), at most `ackermann_backout_speed`, keeping
+`ackermann_backout_clearance` from mapped obstacles; parts of the footprint already touching an
+obstacle may stay so (the rover backs away from what it is stuck against). The answer is on
+`backout_status` as `<state> #<request number>`. With no obstacle map (`sim_env` `rviz_only`) it is
+refused unless `ackermann_backout_without_map`. AutoRally's `mission_manager` uses it when stalled.
+
+**On a real car** (the AutoRally state estimator's `/pose`):
+
+```bash
+ros2 launch sando onboard_sando.launch.py vehicle:=ackermann state_odom_topic:=/pose waypoints:=true \
+    lidar_topic:=/livox/lidar lidar_frame:=livox_frame lidar_mount:="0 0 0.15 0 0 0" base_link_height:=0.15
+```
+
+Without `lidar_topic` SANDO plans in an empty map (`sim_env` `rviz_only`) and `map` → `odom` is the
+identity. With it, `global_mapper_ros` (`rover_global_mapper.yaml`) builds the map from the cloud
+(`sim_env` `hardware`), and `convert_odom_to_state` publishes `map` → `odom` as a vertical shift
+that keeps `base_link` `base_link_height` above `map`'s z = 0 (the state is given in `map` at that
+height). The estimator's height follows GPS altitude and the terrain, while SANDO's band
+(`z_min`..`z_max`) and the mapper's ground cut-off are heights above the ground, so this keeps
+obstacles in the band anywhere. `lidar_mount` (`x y z roll pitch yaw` in `base_link`, which is the
+IMU) is published as a static transform; empty if another node publishes it. The cloud must be
+`sensor_msgs/PointCloud2`: run `livox_ros_driver2` with `xfer_format` 0. Measure
+`base_link_height` and `lidar_mount` on the car: an error of a few centimetres moves the ground
+towards the band. The map is 2.5-D: ground rising ahead of the car (a slope, a kerb) by more than
+`z_min` shows as an obstacle.
+
 Limitations: the local corridors still inflate obstacles by a circle around the rover
 (`drone_bbox`), so gaps the footprint fits through can still be too narrow for a trajectory; and
 `obst_max_vel` matters more than for the drone: below the obstacles' real speed the corridors can

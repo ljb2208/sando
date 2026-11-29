@@ -301,6 +301,7 @@ void SANDO_NODE::declareParameters() {
   this->declare_parameter("ackermann_evasion_enabled", false);
   this->declare_parameter("ackermann_backout_speed", 0.5);
   this->declare_parameter("ackermann_backout_without_map", false);
+  this->declare_parameter("ackermann_backout_clearance", 0.2);
   this->declare_parameter("ackermann_evasion_horizon", 3.0);
   this->declare_parameter("ackermann_evasion_margin", 0.3);
   this->declare_parameter("provide_goal_in_global_frame", false);
@@ -522,6 +523,7 @@ void SANDO_NODE::setParameters() {
       this->get_parameter("hybrid_astar_switch_penalty").as_double();
   par_.ackermann_evasion_enabled = this->get_parameter("ackermann_evasion_enabled").as_bool();
   par_.ackermann_backout_speed = this->get_parameter("ackermann_backout_speed").as_double();
+  par_.ackermann_backout_clearance = this->get_parameter("ackermann_backout_clearance").as_double();
   par_.ackermann_backout_without_map =
       this->get_parameter("ackermann_backout_without_map").as_bool();
   par_.ackermann_evasion_horizon = this->get_parameter("ackermann_evasion_horizon").as_double();

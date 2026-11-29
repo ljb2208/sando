@@ -37,5 +37,13 @@ class OdometryToStateNode : public rclcpp::Node {
   bool publish_tf_ = false;
   // restamp: stamp with this node's clock (e.g. Gazebo sim-time odometry in a wall-clock system)
   bool restamp_ = false;
+  // level_frame (e.g. "map"): a ground vehicle whose pose frame (e.g. the AutoRally estimator's
+  // GPS-referenced "odom") has a height that follows the terrain and GPS altitude. Broadcast
+  // level_frame -> pose frame shifted vertically so the vehicle stays base_height above z = 0 in
+  // level_frame, and give the state in level_frame (x, y unchanged, z = base_height): obstacle
+  // heights in level_frame are then relative to the ground under the vehicle, as SANDO's planning
+  // band and the mapper's ground cut-off assume. "" = off.
+  std::string level_frame_;
+  double base_height_ = 0.0;  // [m] vehicle frame (child_frame_id) above the ground
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
 };

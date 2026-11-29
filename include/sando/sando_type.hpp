@@ -59,6 +59,7 @@ struct Parameters {
   double hybrid_astar_switch_penalty{3.0};      // [m] cost of a forward/reverse change
   bool ackermann_evasion_enabled{false};        // escape moves when stopped and threatened
   double ackermann_backout_speed{0.5};          // [m/s] back-out moves (requestBackout)
+  double ackermann_backout_clearance{0.2};      // [m] kept from obstacles beyond the footprint
   bool ackermann_backout_without_map{false};    // allow back-outs with no obstacle map (rviz_only)
   double ackermann_evasion_horizon{3.0};        // [s] threat look-ahead
   double ackermann_evasion_margin{0.3};         // [m] clearance (beyond the footprint) to keep

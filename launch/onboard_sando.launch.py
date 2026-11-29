@@ -90,8 +90,31 @@ def generate_launch_description():
         default_value="",
         description="Take the vehicle state from this nav_msgs/Odometry topic (e.g. /pose from the "
         "AutoRally state estimator) through convert_odom_to_state, and start no simulator. "
-        "sim_env then defaults to rviz_only: an empty map, so SANDO plans in free space unless a "
-        "map source is added",
+        "sim_env then defaults to rviz_only: an empty map, so SANDO plans in free space unless "
+        "lidar_topic is set",
+    )
+    lidar_topic_arg = DeclareLaunchArgument(
+        "lidar_topic",
+        default_value="",
+        description="With state_odom_topic: the vehicle's lidar (sensor_msgs/PointCloud2, e.g. "
+        "/livox/lidar from livox_ros_driver2 with xfer_format 0). Starts global_mapper_ros "
+        "(rover_global_mapper.yaml) feeding SANDO's map (sim_env hardware), and a levelled map "
+        "frame (see base_link_height). Empty: no map",
+    )
+    lidar_frame_arg = DeclareLaunchArgument(
+        "lidar_frame", default_value="livox_frame",
+        description="frame_id of the lidar cloud",
+    )
+    lidar_mount_arg = DeclareLaunchArgument(
+        "lidar_mount", default_value="0 0 0.15 0 0 0",
+        description="lidar pose in base_link: 'x y z roll pitch yaw' [m, rad], published as a "
+        "static transform base_link -> lidar_frame. Empty: published elsewhere",
+    )
+    base_link_height_arg = DeclareLaunchArgument(
+        "base_link_height", default_value="0.15",
+        description="[m] height of base_link (the estimator's IMU position) above the ground. With "
+        "lidar_topic, map is odom shifted vertically to keep base_link this high, so obstacle "
+        "heights are relative to the ground under the car (SANDO's z_min..z_max band)",
     )
     use_benchmark_arg = DeclareLaunchArgument(
         "use_benchmark",
@@ -184,6 +207,12 @@ def generate_launch_description():
         )
         sim_env_override = LaunchConfiguration("sim_env").perform(context)
         state_odom_topic = LaunchConfiguration("state_odom_topic").perform(context)
+        lidar_topic = LaunchConfiguration("lidar_topic").perform(context) if state_odom_topic else ""
+        lidar_frame = LaunchConfiguration("lidar_frame").perform(context)
+        lidar_mount = LaunchConfiguration("lidar_mount").perform(context).split()
+        base_link_height = float(LaunchConfiguration("base_link_height").perform(context))
+        if lidar_mount and len(lidar_mount) != 6:
+            raise RuntimeError("lidar_mount: 'x y z roll pitch yaw'")
         environment_assumption_override = LaunchConfiguration(
             "environment_assumption"
         ).perform(context)
@@ -247,6 +276,9 @@ def generate_launch_description():
         # Override sim_env if provided (hardware configs may not have sim_env)
         if sim_env_override:
             parameters["sim_env"] = sim_env_override
+        elif state_odom_topic and lidar_topic:
+            # Real vehicle with a lidar: occupancy_grid + unknown_grid from global_mapper_ros
+            parameters["sim_env"] = "hardware"
         elif state_odom_topic:
             # Real vehicle state, no simulator: rviz_only starts SANDO with an empty map
             parameters["sim_env"] = "rviz_only"
@@ -532,7 +564,18 @@ def generate_launch_description():
         # Return launch description
         nodes_to_start = [sando_node]
         if state_odom_topic:
-            # External odometry (e.g. the AutoRally state estimator's /pose: world-frame twist)
+            # External odometry (e.g. the AutoRally state estimator's /pose: world-frame twist).
+            # SANDO plans and draws in "map"; the AutoRally state estimator publishes in "odom"
+            # (odom -> base_link on TF). Both are ENU about the same origin (/local_origin, which
+            # waypoint_follower also uses). Without a lidar they are the same frame; with one, map
+            # is odom shifted vertically (published here) so the car stays base_link_height above
+            # z = 0: odom's height follows GPS altitude and the terrain, while SANDO's planning
+            # band and the mapper's ground cut-off are heights above the ground
+            odom_to_state_params = {"twist_in_body_frame": False}
+            if lidar_topic:
+                odom_to_state_params.update(
+                    {"level_frame": "map", "base_height": base_link_height}
+                )
             nodes_to_start.append(
                 Node(
                     package="sando",
@@ -540,22 +583,61 @@ def generate_launch_description():
                     name="odom_to_state",
                     namespace=namespace,
                     output="screen",
-                    parameters=[{"twist_in_body_frame": False}],
+                    parameters=[odom_to_state_params],
                     remappings=[("odom", state_odom_topic)],
                 )
             )
-            # SANDO plans and draws in "map"; the AutoRally state estimator publishes in "odom"
-            # (odom -> base_link on TF). Both are ENU about the same origin (/local_origin, which
-            # waypoint_follower also uses), so they are the same frame
-            nodes_to_start.append(
-                Node(
-                    package="tf2_ros",
-                    executable="static_transform_publisher",
-                    name="map_to_odom",
-                    namespace=namespace,
-                    arguments=["--frame-id", "map", "--child-frame-id", "odom"],
+            if not lidar_topic:
+                nodes_to_start.append(
+                    Node(
+                        package="tf2_ros",
+                        executable="static_transform_publisher",
+                        name="map_to_odom",
+                        namespace=namespace,
+                        arguments=["--frame-id", "map", "--child-frame-id", "odom"],
+                    )
                 )
-            )
+            else:
+                if lidar_mount:
+                    x, y, z, roll, pitch, yaw = lidar_mount
+                    nodes_to_start.append(
+                        Node(
+                            package="tf2_ros",
+                            executable="static_transform_publisher",
+                            name="base_link_to_lidar",
+                            namespace=namespace,
+                            arguments=["--x", x, "--y", y, "--z", z, "--roll", roll,
+                                       "--pitch", pitch, "--yaw", yaw,
+                                       "--frame-id", "base_link", "--child-frame-id", lidar_frame],
+                        )
+                    )
+                # Lidar -> occupancy_grid + unknown_grid (in map) for SANDO, as the Gazebo rover
+                # (run_sim.py) with rover_global_mapper.yaml; the grid follows the state
+                nodes_to_start.append(
+                    Node(
+                        package="global_mapper_ros",
+                        executable="global_mapper_node",
+                        name="global_mapper_ros",
+                        namespace=namespace,
+                        output="screen",
+                        parameters=[
+                            os.path.join(
+                                get_package_share_directory("global_mapper_ros"),
+                                "cfg",
+                                "rover_global_mapper.yaml",
+                            ),
+                            {"pose_type": "state", "global_frame": "map", "drone_frame": lidar_frame},
+                        ],
+                        remappings=[
+                            ("depth_pointcloud_topic", lidar_topic),
+                            ("pose_topic", "state"),
+                            ("occupancy_grid_topic", "occupancy_grid"),
+                            ("unknown_grid_topic", "unknown_grid"),
+                            ("goal_topic", "mapper_goal_unused"),
+                            ("odom_topic", "mapper_odom_unused"),
+                        ],
+                    )
+                )
         elif use_hardware and use_onboard_localization:
             nodes_to_start.append(odom_to_global_state_node)
         elif use_hardware:
@@ -663,6 +745,10 @@ def generate_launch_description():
             web_port_arg,
             waypoints_arg,
             state_odom_topic_arg,
+            lidar_topic_arg,
+            lidar_frame_arg,
+            lidar_mount_arg,
+            base_link_height_arg,
             use_benchmark_arg,
             use_hardware_arg,
             use_onboard_localization_arg,

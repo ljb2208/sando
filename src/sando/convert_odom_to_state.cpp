@@ -19,7 +19,13 @@ OdometryToStateNode::OdometryToStateNode() : Node("odometry_to_state_node") {
   twist_in_body_frame_ = this->declare_parameter("twist_in_body_frame", false);
   publish_tf_ = this->declare_parameter("publish_tf", false);
   restamp_ = this->declare_parameter("restamp", false);
-  if (publish_tf_) tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+  level_frame_ = this->declare_parameter("level_frame", std::string(""));
+  base_height_ = this->declare_parameter("base_height", 0.0);
+  if (publish_tf_ || !level_frame_.empty())
+    tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+  if (!level_frame_.empty())
+    RCLCPP_INFO(this->get_logger(), "Levelled frame %s: vehicle kept %.2f m above its z = 0",
+                level_frame_.c_str(), base_height_);
 }
 
 void OdometryToStateNode::callback(const nav_msgs::msg::Odometry::SharedPtr odom_msg) {
@@ -53,10 +59,23 @@ void OdometryToStateNode::callback(const nav_msgs::msg::Odometry::SharedPtr odom
   state_msg.quat.z = odom_msg->pose.pose.orientation.z;
   state_msg.quat.w = odom_msg->pose.pose.orientation.w;
 
+  if (!level_frame_.empty()) {
+    // level_frame -> pose frame: only a vertical shift, so x, y (and the ENU axes) are shared
+    geometry_msgs::msg::TransformStamped tf;
+    tf.header.stamp = state_msg.header.stamp;
+    tf.header.frame_id = level_frame_;
+    tf.child_frame_id = odom_msg->header.frame_id;
+    tf.transform.translation.z = base_height_ - odom_msg->pose.pose.position.z;
+    tf.transform.rotation.w = 1.0;
+    tf_broadcaster_->sendTransform(tf);
+    state_msg.header.frame_id = level_frame_;
+    state_msg.pos.z = base_height_;
+  }
+
   // Publish the State message
   state_publisher_->publish(state_msg);
 
-  if (tf_broadcaster_) {
+  if (publish_tf_) {
     geometry_msgs::msg::TransformStamped tf;
     tf.header = odom_msg->header;
     tf.header.stamp = state_msg.header.stamp;

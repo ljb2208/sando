@@ -41,6 +41,8 @@ sando_node:
     # --- Back-out: reverse moves on request (backout_request, e.g. the mission manager's stall
     #     recovery), straight or arced, clear of mapped obstacles ---
     ackermann_backout_speed: 0.5          # [m/s]
+    ackermann_backout_clearance: 0.2      # [m] kept from mapped obstacles beyond the footprint (the
+                                          #     map margin, inflation_hgp, rounds to whole cells)
     ackermann_backout_without_map: false  # refuse with no obstacle map (sim_env rviz_only, as with
                                           # state_odom_topic and no map source): reversing blind
 
