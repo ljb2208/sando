@@ -18,6 +18,10 @@
 // with e_x, e_y the reference position in the rover frame, e_yaw = yaw_ref - yaw, yaw_ref the
 // planned vehicle heading (SANDO's goal yaw), v_ref the reference speed, negative when the
 // reference velocity points against the heading (reversing), and omega_ref the goal's dyaw.
+//
+// Fail safe: the speed is zero when SANDO's goal is older than goal_timeout, or the vehicle state
+// is older than state_timeout (a stopped or crashed state estimator would otherwise leave the
+// rover driving on a frozen position).
 
 #include <algorithm>
 #include <cmath>
@@ -51,6 +55,7 @@ class AckermannController : public rclcpp::Node {
     kyaw_ = declare_parameter("k_yaw", 2.0);
     rate_hz_ = declare_parameter("rate_hz", 50.0);
     goal_timeout_ = declare_parameter("goal_timeout", 0.5);
+    state_timeout_ = declare_parameter("state_timeout", 0.2);
 
     pub_cmd_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 10);
     pub_steer_ = create_publisher<std_msgs::msg::Float64>("steering_angle", 10);
@@ -65,6 +70,7 @@ class AckermannController : public rclcpp::Node {
         "state", 10, [this](const dynus_interfaces::msg::State& m) {
           std::lock_guard<std::mutex> lk(mtx_);
           state_ = m;
+          state_t_ = now();
           have_state_ = true;
         });
     timer_ = create_wall_timer(
@@ -78,18 +84,26 @@ class AckermannController : public rclcpp::Node {
   void step() {
     dynus_interfaces::msg::Goal g;
     dynus_interfaces::msg::State s;
-    rclcpp::Time goal_t;
+    rclcpp::Time goal_t, state_t;
     {
       std::lock_guard<std::mutex> lk(mtx_);
       if (!have_goal_ || !have_state_) return;
       g = goal_;
       s = state_;
       goal_t = goal_t_;
+      state_t = state_t_;
     }
     const double dt = 1.0 / rate_hz_;
 
     double v_cmd = 0.0, steer = steer_;
-    if ((now() - goal_t).seconds() <= goal_timeout_) {  // stop if SANDO stops sending
+    const bool state_fresh = (now() - state_t).seconds() <= state_timeout_;
+    if (!state_fresh) {
+      RCLCPP_WARN_THROTTLE(
+          get_logger(), *get_clock(), 2000, "State is %.2f s old (state_timeout %.2f s): stopping",
+          (now() - state_t).seconds(), state_timeout_);
+    }
+    // stop if SANDO stops sending, or the state goes stale
+    if (state_fresh && (now() - goal_t).seconds() <= goal_timeout_) {
       const double yaw = yawFromQuat(s.quat);
       const double vx = g.v.x, vy = g.v.y;
       const double speed_ref = std::hypot(vx, vy);
@@ -134,12 +148,13 @@ class AckermannController : public rclcpp::Node {
     pub_steer_->publish(st);
   }
 
-  double wheelbase_, max_steer_, max_steer_rate_, v_max_, kx_, ky_, kyaw_, rate_hz_, goal_timeout_;
+  double wheelbase_, max_steer_, max_steer_rate_, v_max_, kx_, ky_, kyaw_, rate_hz_, goal_timeout_,
+      state_timeout_;
   double steer_ = 0.0;
   std::mutex mtx_;
   dynus_interfaces::msg::Goal goal_;
   dynus_interfaces::msg::State state_;
-  rclcpp::Time goal_t_;
+  rclcpp::Time goal_t_, state_t_;
   bool have_goal_ = false, have_state_ = false;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr pub_cmd_;
   rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr pub_steer_;

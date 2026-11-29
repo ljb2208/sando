@@ -180,6 +180,25 @@ SANDO_NODE::SANDO_NODE() : Node("sando_node") {
 
   // Planner status for the web UI and other monitors (the status only lives inside SANDO)
   pub_status_ = this->create_publisher<std_msgs::msg::String>("sando_status", 10);
+
+  // Back-out requests (e.g. a mission manager whose vehicle is stuck): reverse this far [m]; <= 0
+  // cancels. The result is published on backout_status with the planner status.
+  pub_backout_status_ = this->create_publisher<std_msgs::msg::String>("backout_status", 10);
+  sub_backout_ = this->create_subscription<std_msgs::msg::Float64>(
+      "backout_request", 10, [this](const std_msgs::msg::Float64& m) {
+        if (!sando_ptr_) return;
+        if (!par_.isAckermann()) {
+          RCLCPP_WARN(this->get_logger(), "Back-out requested: only for Ackermann vehicles");
+          return;
+        }
+        RCLCPP_INFO(this->get_logger(), "Back-out requested: %.2f m", m.data);
+        // Moves are driven by the replanning loop, which starts with the first goal
+        if (m.data > 0.0 && (!timer_replanning_ || timer_replanning_->is_canceled())) {
+          sando_ptr_->refuseBackout("no goal yet (planner not running)");
+          return;
+        }
+        sando_ptr_->requestBackout(m.data);
+      });
   timer_status_ = this->create_wall_timer(
       200ms, std::bind(&SANDO_NODE::publishStatus, this), this->cb_group_mu_7_);
 
@@ -280,6 +299,8 @@ void SANDO_NODE::declareParameters() {
   this->declare_parameter("hybrid_astar_reverse_penalty", 2.0);
   this->declare_parameter("hybrid_astar_switch_penalty", 3.0);
   this->declare_parameter("ackermann_evasion_enabled", false);
+  this->declare_parameter("ackermann_backout_speed", 0.5);
+  this->declare_parameter("ackermann_backout_without_map", false);
   this->declare_parameter("ackermann_evasion_horizon", 3.0);
   this->declare_parameter("ackermann_evasion_margin", 0.3);
   this->declare_parameter("provide_goal_in_global_frame", false);
@@ -500,6 +521,9 @@ void SANDO_NODE::setParameters() {
   par_.hybrid_astar_switch_penalty =
       this->get_parameter("hybrid_astar_switch_penalty").as_double();
   par_.ackermann_evasion_enabled = this->get_parameter("ackermann_evasion_enabled").as_bool();
+  par_.ackermann_backout_speed = this->get_parameter("ackermann_backout_speed").as_double();
+  par_.ackermann_backout_without_map =
+      this->get_parameter("ackermann_backout_without_map").as_bool();
   par_.ackermann_evasion_horizon = this->get_parameter("ackermann_evasion_horizon").as_double();
   par_.ackermann_evasion_margin = this->get_parameter("ackermann_evasion_margin").as_double();
   if (par_.isAckermann() &&
@@ -1106,6 +1130,11 @@ void SANDO_NODE::publishStatus() {
   std_msgs::msg::String msg;
   msg.data = (status >= 0 && status < 5) ? kNames[status] : "UNKNOWN";
   pub_status_->publish(msg);
+  if (par_.isAckermann()) {
+    std_msgs::msg::String b;
+    b.data = sando_ptr_ ? sando_ptr_->getBackoutStatus() : "IDLE";
+    pub_backout_status_->publish(b);
+  }
 }
 
 void SANDO_NODE::publishTrackedObstacles() {

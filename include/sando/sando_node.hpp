@@ -50,6 +50,7 @@
 #include <std_msgs/msg/color_rgba.hpp>
 #include <std_msgs/msg/empty.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
@@ -230,6 +231,8 @@ class SANDO_NODE : public rclcpp::Node {
   rclcpp::TimerBase::SharedPtr timer_cleanup_old_trajs_;
   rclcpp::TimerBase::SharedPtr timer_status_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_status_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_backout_status_;
+  rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr sub_backout_;
   rclcpp::TimerBase::SharedPtr timer_tracked_obstacles_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_tracked_obstacles_;
 

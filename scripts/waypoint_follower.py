@@ -16,6 +16,10 @@ handing SANDO one terminal goal at a time.
 SANDO plans each goal to a stop, so the follower moves on to the next waypoint once the vehicle is
 within switch_radius of the current one; only the last waypoint is driven to until SANDO reports
 GOAL_REACHED (or the vehicle is within goal_radius of it).
+
+SANDO reports GOAL_REACHED when its own plan ends, even if the vehicle stalled or slipped short of
+the goal. While it does and the waypoint is not reached, the goal is sent again every
+resend_period seconds so SANDO plans from where the vehicle actually is.
 """
 
 import math
@@ -96,6 +100,7 @@ class WaypointFollower(Node):
         p = lambda name, default: self.declare_parameter(name, default).value  # noqa: E731
         self.switch_radius = p("switch_radius", 2.0)  # [m] move on to the next waypoint
         self.goal_radius = p("goal_radius", 0.5)  # [m] last waypoint reached
+        self.resend_period = p("resend_period", 1.0)  # [s] goal resend while SANDO stopped short
         self.min_spacing = p("min_spacing", 1.0)  # [m] closer waypoints are dropped
         self.start_at_nearest = p("start_at_nearest", True)  # else always start at the first
         self.loop = p("loop", False)  # back to the first waypoint after the last
@@ -111,6 +116,7 @@ class WaypointFollower(Node):
         self.proj = None
         self.pos = None
         self.sando_status = ""
+        self.goal_time = None  # when the current goal was last sent
 
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -199,6 +205,7 @@ class WaypointFollower(Node):
         msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = x, y, self.goal_z
         msg.pose.orientation.w = 1.0
         self.pub_goal.publish(msg)
+        self.goal_time = self.get_clock().now()
 
     def stop(self):
         """SANDO has no cancel: a goal at the vehicle's position brings it to a stop there."""
@@ -232,15 +239,23 @@ class WaypointFollower(Node):
         if i != self.index:
             self.send_goal(i)
             return
-        if i + 1 < len(self.points):
-            return
         d = math.dist(self.points[i], self.pos)
-        if d < self.goal_radius or (self.sando_status == "GOAL_REACHED" and d < self.switch_radius):
+        if i + 1 == len(self.points) and (
+                d < self.goal_radius or (self.sando_status == "GOAL_REACHED" and d < self.switch_radius)):
             if self.loop and len(self.points) > 1:
                 self.send_goal(0)
             else:
                 self.done = True
                 self.get_logger().info("Last waypoint reached")
+            return
+        # not reached, but SANDO's plan has ended: send the goal again
+        if self.sando_status == "GOAL_REACHED" and self.goal_time is not None and \
+                (self.get_clock().now() - self.goal_time).nanoseconds * 1e-9 >= self.resend_period:
+            x, y = self.points[i]
+            self.publish_goal(x, y)
+            self.get_logger().info(
+                f"SANDO stopped {d:.1f} m short of waypoint {i + 1}/{len(self.points)}: goal resent",
+                throttle_duration_sec=5.0)
 
     def set_status(self, text):
         self.pub_status.publish(String(data=text))

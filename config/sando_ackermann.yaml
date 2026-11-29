@@ -38,6 +38,12 @@ sando_node:
     ackermann_evasion_horizon: 3.0        # [s] threat look-ahead
     ackermann_evasion_margin: 0.3         # [m] clearance beyond the footprint circle to keep
 
+    # --- Back-out: reverse moves on request (backout_request, e.g. the mission manager's stall
+    #     recovery), straight or arced, clear of mapped obstacles ---
+    ackermann_backout_speed: 0.5          # [m/s]
+    ackermann_backout_without_map: false  # refuse with no obstacle map (sim_env rviz_only, as with
+                                          # state_odom_topic and no map source): reversing blind
+
     # --- Planar planning band ---
     # Obstacles between z_min and z_max (above the ground, up to above the rover) block it; the
     # band is wide enough for the corridor inflation, with the plane in the middle

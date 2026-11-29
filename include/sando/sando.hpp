@@ -262,6 +262,15 @@ class SANDO {
    *  Returns true when an escape move was started. */
   bool checkGroundEvasion(double current_time);
 
+  /** @brief Ackermann: replace the plan with a constant-steering move of length S (dir +1
+   *  forward, -1 reverse) from st, ending at rest; v_peak > 0 caps its speed. Sets
+   *  evasion_active_ (no replanning until it is driven). */
+  void startArcMove(const RobotState& st, int dir, double kappa, double S, double v_peak = 0.0);
+
+  /** @brief Ackermann: start (or cancel) a requested back-out move; replan thread. */
+  void processBackoutRequest(double current_time);
+  void setBackoutStatus(const std::string& s);
+
   /** @brief Smallest predicted clearance between the rover's footprint circle at (x, y) and the
    *  tracked obstacles reaching the planning band, at absolute time t_abs. */
   double evasionClearance(
@@ -313,6 +322,20 @@ class SANDO {
    *  @return DroneStatus integer value.
    */
   int getDroneStatus() const { return drone_status_; }
+
+  /** @brief Ackermann: ask for a back-out move (thread safe; done at the next replan): reverse
+   *  `distance` metres (or half that), straight or along an arc, clear of mapped obstacles, at
+   *  most ackermann_backout_speed. For a vehicle stuck in front of something the map does not
+   *  show. distance <= 0 cancels a running back-out (the vehicle stops). */
+  void requestBackout(double distance);
+
+  /** @brief Answer a back-out request with a refusal without trying it (thread safe). */
+  void refuseBackout(const std::string& why);
+
+  /** @brief State of the last back-out request, "<state> #<request number>": state "IDLE",
+   *  "BACKOUT REQUESTED", "BACKING OUT ...", "BACKOUT DONE", "BACKOUT REFUSED: <why>" or
+   *  "BACKOUT CANCELLED". */
+  std::string getBackoutStatus();
 
   /** @brief Whether the last replan() call planned (true) or was skipped (false): not ready, no
    *  replan needed near the goal, idle while hovering, ... A skipped replan is not a failure.
@@ -628,6 +651,12 @@ class SANDO {
   double hybrid_astar_time_ms_ = 0.0;
   bool evasion_active_ = false;  // Ackermann: an escape move is being driven (no replanning)
   int evasion_count_ = 0;
+  bool backout_active_ = false;  // the escape move being driven is a requested back-out
+  std::mutex mtx_backout_;       // guards the three below (request from the node's callback)
+  bool backout_pending_ = false;
+  double backout_request_ = 0.0;
+  std::string backout_status_ = "IDLE";
+  int backout_seq_ = 0;          // requests so far
   double prev_dyaw_ = 0.0;                               // Previous dyaw
   double dyaw_filtered_ = 0.0;                           // Filtered dyaw
   PieceWisePol pwp_to_share_;                            // Piecewise polynomial to share

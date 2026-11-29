@@ -12,9 +12,62 @@
 #include <deque>
 #include <unordered_set>
 #include <fstream>
+#include <sstream>
 
 using namespace sando;
 using namespace termcolor;
+
+namespace {
+
+// Ackermann: a constant-steering arc from (x0, y0, yaw0), driven with a trapezoidal speed profile
+// that ends at rest (evasion and back-out moves)
+struct ArcMove {
+  double x0, y0, yaw0, acc, v_peak_max;
+  struct Profile {
+    double t_acc, t_cruise, v_peak, T;
+  };
+
+  // Pose after driving arc length s (signed by dir) with curvature kappa
+  void poseAt(double s, int dir, double kappa, double& x, double& y, double& yaw) const {
+    const double d = dir * s;
+    if (std::fabs(kappa) < 1e-9) {
+      x = x0 + d * std::cos(yaw0);
+      y = y0 + d * std::sin(yaw0);
+      yaw = yaw0;
+    } else {
+      yaw = yaw0 + d * kappa;
+      x = x0 + (std::sin(yaw) - std::sin(yaw0)) / kappa;
+      y = y0 + (std::cos(yaw0) - std::cos(yaw)) / kappa;
+    }
+  }
+  Profile profile(double S) const {
+    Profile p;
+    p.v_peak = std::min(v_peak_max, std::sqrt(acc * S));
+    p.t_acc = p.v_peak / acc;
+    p.t_cruise = std::max(0.0, (S - p.v_peak * p.t_acc) / p.v_peak);
+    p.T = 2.0 * p.t_acc + p.t_cruise;
+    return p;
+  }
+  // Distance, speed and acceleration at time t
+  void profileAt(const Profile& p, double t, double& s, double& v, double& a) const {
+    if (t <= p.t_acc) {
+      v = acc * t, a = acc, s = 0.5 * acc * t * t;
+    } else if (t <= p.t_acc + p.t_cruise) {
+      v = p.v_peak, a = 0.0, s = 0.5 * p.v_peak * p.t_acc + p.v_peak * (t - p.t_acc);
+    } else {
+      const double td = std::min(t, p.T) - p.t_acc - p.t_cruise;
+      v = std::max(0.0, p.v_peak - acc * td), a = (t < p.T) ? -acc : 0.0;
+      s = 0.5 * p.v_peak * p.t_acc + p.v_peak * p.t_cruise + p.v_peak * td - 0.5 * acc * td * td;
+    }
+  }
+};
+
+// Moves start from the vehicle's state, at moderate acceleration and speed
+ArcMove arcMoveFrom(const RobotState& st, double a_max, double v_max) {
+  return ArcMove{st.pos[0], st.pos[1], st.yaw, std::min(a_max, 2.0), std::min(v_max, 1.5)};
+}
+
+}  // namespace
 
 typedef timer::Timer MyTimer;
 
@@ -635,7 +688,10 @@ std::tuple<bool, bool> SANDO::replan(double last_replaning_computation_time, dou
 
   // Ackermann evasion: while an escape move is driven, do not replan; when it is done, resume
   // (heading back to the goal if the rover was parked there)
-  if (par_.isAckermann() && par_.ackermann_evasion_enabled && state_initialized_) {
+  // A back-out move (requested by a mission manager when the vehicle is stuck) is driven the same
+  // way, also with evasion off
+  if (par_.isAckermann() && state_initialized_) {
+    processBackoutRequest(current_time);
     if (evasion_active_) {
       size_t remaining;
       {
@@ -644,6 +700,10 @@ std::tuple<bool, bool> SANDO::replan(double last_replaning_computation_time, dou
       }
       if (remaining > 1) return std::make_tuple(false, false);
       evasion_active_ = false;
+      if (backout_active_) {
+        backout_active_ = false;
+        setBackoutStatus("BACKOUT DONE");
+      }
       RobotState st, g_term;
       getState(st);
       getGterm(g_term);
@@ -651,7 +711,8 @@ std::tuple<bool, bool> SANDO::replan(double last_replaning_computation_time, dou
           (st.pos - g_term.pos).head<2>().norm() > par_.goal_radius)
         changeDroneStatus(DroneStatus::TRAVELING);
     }
-    if (checkGroundEvasion(current_time)) return std::make_tuple(false, false);
+    if (par_.ackermann_evasion_enabled && checkGroundEvasion(current_time))
+      return std::make_tuple(false, false);
   }
 
   // Check if we need to replan
@@ -1597,45 +1658,7 @@ bool SANDO::checkGroundEvasion(double current_time) {
   const sando::HybridAStar checker(cfg);
 
   const double L = par_.ackermann_wheelbase;
-  const double acc = std::min(par_.a_max, 2.0), v_peak_max = std::min(par_.v_max, 1.5);
-  const double x0 = st.pos[0], y0 = st.pos[1], yaw0 = st.yaw;
-  // Pose after driving arc length s (signed by dir) with a fixed steering angle
-  auto pose_at = [&](double s, int dir, double kappa, double& x, double& y, double& yaw) {
-    const double d = dir * s;
-    if (std::fabs(kappa) < 1e-9) {
-      x = x0 + d * std::cos(yaw0);
-      y = y0 + d * std::sin(yaw0);
-      yaw = yaw0;
-    } else {
-      yaw = yaw0 + d * kappa;
-      x = x0 + (std::sin(yaw) - std::sin(yaw0)) / kappa;
-      y = y0 + (std::cos(yaw0) - std::cos(yaw)) / kappa;
-    }
-  };
-  // Trapezoidal speed profile over length S (stop at the end): distance, speed, acceleration
-  struct Profile {
-    double t_acc, t_cruise, v_peak, T;
-  };
-  auto make_profile = [&](double S) {
-    Profile p;
-    p.v_peak = std::min(v_peak_max, std::sqrt(acc * S));
-    p.t_acc = p.v_peak / acc;
-    p.t_cruise = std::max(0.0, (S - p.v_peak * p.t_acc) / p.v_peak);
-    p.T = 2.0 * p.t_acc + p.t_cruise;
-    return p;
-  };
-  auto profile_at = [&](const Profile& p, double t, double& s, double& v, double& a) {
-    if (t <= p.t_acc) {
-      v = acc * t, a = acc, s = 0.5 * acc * t * t;
-    } else if (t <= p.t_acc + p.t_cruise) {
-      v = p.v_peak, a = 0.0, s = 0.5 * p.v_peak * p.t_acc + p.v_peak * (t - p.t_acc);
-    } else {
-      const double td = std::min(t, p.T) - p.t_acc - p.t_cruise;
-      v = std::max(0.0, p.v_peak - acc * td), a = (t < p.T) ? -acc : 0.0;
-      s = 0.5 * p.v_peak * p.t_acc + p.v_peak * p.t_cruise + p.v_peak * td - 0.5 * acc * td * td;
-    }
-  };
-
+  const ArcMove arc = arcMoveFrom(st, par_.a_max, par_.v_max);
   double best_score = stay + 0.15;  // must clearly beat staying
   int best_dir = 0;
   double best_kappa = 0.0, best_S = 0.0;
@@ -1649,17 +1672,17 @@ bool SANDO::checkGroundEvasion(double current_time) {
         bool free = true;
         for (double s = 0.1; s <= S + 1e-9 && free; s += 0.1) {
           double x, y, yaw;
-          pose_at(s, dir, kappa, x, y, yaw);
+          arc.poseAt(s, dir, kappa, x, y, yaw);
           free = checker.footprintFree(map, x, y, yaw);
         }
         if (!free) continue;
         // Moving obstacles: predicted clearance while driving it and after stopping
-        const Profile prof = make_profile(S);
+        const ArcMove::Profile prof = arc.profile(S);
         double clearance = 1e9;
         for (double t = 0.0; t <= std::max(H, prof.T + 1.0) + 1e-9; t += dt) {
           double s, v, a, x, y, yaw;
-          profile_at(prof, t, s, v, a);
-          pose_at(s, dir, kappa, x, y, yaw);
+          arc.profileAt(prof, t, s, v, a);
+          arc.poseAt(s, dir, kappa, x, y, yaw);
           clearance = std::min(clearance, evasionClearance(x, y, current_time + t, trajs));
         }
         // Prefer forward and shorter moves when about equal
@@ -1675,22 +1698,34 @@ bool SANDO::checkGroundEvasion(double current_time) {
     return false;
   }
 
-  // Drive it: setpoints every dc along the arc, ending at rest
-  const Profile prof = make_profile(best_S);
+  startArcMove(st, best_dir, best_kappa, best_S);
+  ++evasion_count_;
+  std::cout << bold << yellow << "[evasion] #" << evasion_count_ << ": obstacle predicted within "
+            << stay << " m; driving " << (best_dir > 0 ? "forward" : "in reverse") << " " << best_S
+            << " m (steer " << std::atan(best_kappa * par_.ackermann_wheelbase) * 180.0 / M_PI
+            << " deg), predicted clearance " << best_score << " m" << reset << std::endl;
+  return true;
+}
+
+void SANDO::startArcMove(const RobotState& st, int dir, double kappa, double S, double v_peak) {
+  ArcMove arc = arcMoveFrom(st, par_.a_max, par_.v_max);
+  if (v_peak > 0.0) arc.v_peak_max = std::min(arc.v_peak_max, v_peak);
+  // Setpoints every dc along the arc, ending at rest
+  const ArcMove::Profile prof = arc.profile(S);
   std::deque<RobotState> moves;
   for (double t = 0.0;; t += par_.dc) {
     const bool last = t >= prof.T;
     double s, v, a, x, y, yaw;
-    profile_at(prof, std::min(t, prof.T), s, v, a);
-    pose_at(s, best_dir, best_kappa, x, y, yaw);
+    arc.profileAt(prof, std::min(t, prof.T), s, v, a);
+    arc.poseAt(s, dir, kappa, x, y, yaw);
     RobotState sp;
     sp.setPos(x, y, par_.ground_plane_z);
     const Eigen::Vector3d t_hat(std::cos(yaw), std::sin(yaw), 0.0);
     const Eigen::Vector3d n_hat(-std::sin(yaw), std::cos(yaw), 0.0);
-    sp.vel = best_dir * v * t_hat;
-    sp.accel = best_dir * a * t_hat + best_kappa * v * v * n_hat;
+    sp.vel = dir * v * t_hat;
+    sp.accel = dir * a * t_hat + kappa * v * v * n_hat;
     sp.yaw = yaw;
-    sp.dyaw = best_dir * best_kappa * v;
+    sp.dyaw = dir * kappa * v;
     if (last) sp.vel.setZero(), sp.accel.setZero(), sp.dyaw = 0.0;
     moves.push_back(sp);
     if (last) break;
@@ -1700,12 +1735,153 @@ bool SANDO::checkGroundEvasion(double current_time) {
     plan_ = moves;
   }
   evasion_active_ = true;
-  ++evasion_count_;
-  std::cout << bold << yellow << "[evasion] #" << evasion_count_ << ": obstacle predicted within "
-            << stay << " m; driving " << (best_dir > 0 ? "forward" : "in reverse") << " " << best_S
-            << " m (steer " << std::atan(best_kappa * L) * 180.0 / M_PI
-            << " deg), predicted clearance " << best_score << " m" << reset << std::endl;
-  return true;
+}
+
+void SANDO::requestBackout(double distance) {
+  std::lock_guard<std::mutex> lk(mtx_backout_);
+  backout_request_ = distance;
+  backout_pending_ = true;
+  // A new request: a new number, so a requester never takes the previous result for its answer
+  if (distance > 0.0) {
+    ++backout_seq_;
+    backout_status_ = "BACKOUT REQUESTED";
+  }
+}
+
+void SANDO::refuseBackout(const std::string& why) {
+  std::lock_guard<std::mutex> lk(mtx_backout_);
+  ++backout_seq_;
+  backout_status_ = "BACKOUT REFUSED: " + why;
+}
+
+std::string SANDO::getBackoutStatus() {
+  std::lock_guard<std::mutex> lk(mtx_backout_);
+  return backout_status_ + " #" + std::to_string(backout_seq_);
+}
+
+void SANDO::setBackoutStatus(const std::string& s) {
+  {
+    std::lock_guard<std::mutex> lk(mtx_backout_);
+    backout_status_ = s;
+  }
+  std::cout << bold << yellow << "[backout] " << s << reset << std::endl;
+}
+
+void SANDO::processBackoutRequest(double current_time) {
+  double distance;
+  {
+    std::lock_guard<std::mutex> lk(mtx_backout_);
+    if (!backout_pending_) return;
+    backout_pending_ = false;
+    distance = backout_request_;
+  }
+  RobotState st;
+  getState(st);
+
+  // Cancel (distance <= 0): stop where the vehicle is, then replan as usual
+  if (!(distance > 0.0)) {
+    if (backout_active_) {
+      RobotState stop = st;
+      stop.vel.setZero(), stop.accel.setZero(), stop.dyaw = 0.0;
+      {
+        std::lock_guard<std::mutex> lk(mtx_plan_);
+        plan_.clear();
+        plan_.push_back(stop);
+      }
+      evasion_active_ = backout_active_ = false;
+      setBackoutStatus("BACKOUT CANCELLED");
+    }
+    return;
+  }
+
+  auto refuse = [&](const std::string& why) { setBackoutStatus("BACKOUT REFUSED: " + why); };
+  if (!par_.ackermann_allow_reverse) return refuse("ackermann_allow_reverse is off");
+  if (evasion_active_) return refuse(backout_active_ ? "already backing out" : "evasion move running");
+  if (std::hypot(st.vel[0], st.vel[1]) > 0.3) return refuse("vehicle moving");
+  // rviz_only: no obstacle source at all (e.g. state from the AutoRally estimator, no lidar map),
+  // so nothing behind could be seen
+  if (par_.sim_env == "rviz_only" && !par_.ackermann_backout_without_map)
+    return refuse("no obstacle map (sim_env rviz_only; ackermann_backout_without_map allows it)");
+  // The latest map, not the last global plan's snapshot: a stuck vehicle may not have planned for
+  // a while (and the replan loop only updates the map when it plans)
+  if (!hgp_manager_.isMapInitialized()) return refuse("no map");
+  updateMap(current_time);
+  auto mu = hgp_manager_.getMapUtilSharedPtr();
+  if (!mu) return refuse("no map");
+
+  const sando::HybridAStarMap map = makePlanarMap(mu);
+  const ArcMove arc = arcMoveFrom(st, par_.a_max, par_.v_max);
+  const double max_kappa =
+      std::tan(par_.ackermann_max_steering_deg * M_PI / 180.0) / par_.ackermann_wheelbase;
+
+  // Footprint samples (body frame, about the vehicle position), at most a cell apart. A stuck
+  // vehicle is usually inside an obstacle's margin already (at its front, or at its sides in a
+  // narrow lane), so a sample blocked at the start may stay blocked: a pose counts as free when no
+  // other sample is blocked, i.e. the move takes no part of the vehicle into an obstacle it was not
+  // already touching. Blocked means a mapped obstacle (with its margin) or outside the map, as for
+  // the forward plans (the voxel map does not keep observed free space).
+  const double len = par_.ackermann_footprint[0], wid = par_.ackermann_footprint[1];
+  const int nu = std::max(2, static_cast<int>(std::ceil(len / map.res)) + 1);
+  const int nv = std::max(2, static_cast<int>(std::ceil(wid / map.res)) + 1);
+  std::vector<std::pair<double, double>> samples;
+  for (int i = 0; i < nu; ++i)
+    for (int j = 0; j < nv; ++j)
+      samples.emplace_back(-len / 2 + len * i / (nu - 1), -wid / 2 + wid * j / (nv - 1));
+  const double x_max = map.x_min + map.nx * map.res, y_max = map.y_min + map.ny * map.res;
+  auto sample_blocked = [&](double x, double y, double yaw, size_t k, bool& outside) {
+    const auto& [u, v] = samples[k];
+    const double px = x + u * std::cos(yaw) - v * std::sin(yaw);
+    const double py = y + u * std::sin(yaw) + v * std::cos(yaw);
+    outside = px < map.x_min || py < map.y_min || px >= x_max || py >= y_max;
+    return outside || map.occupied(px, py);
+  };
+  std::vector<char> blocked0(samples.size());
+  for (size_t k = 0; k < samples.size(); ++k) {
+    bool outside;
+    blocked0[k] = sample_blocked(st.pos[0], st.pos[1], st.yaw, k, outside);
+  }
+  // "" if the pose is free in that sense, else why not
+  auto check_pose = [&](double x, double y, double yaw) -> std::string {
+    for (size_t k = 0; k < samples.size(); ++k) {
+      bool outside;
+      if (blocked0[k] || !sample_blocked(x, y, yaw, k, outside)) continue;
+      if (outside) return "outside the map";
+      return samples[k].first > 0.0 ? "front swings into an obstacle" : "blocked";
+    }
+    return "";
+  };
+
+  // Straight back first, then gentle and full arcs; a shorter move if the full one is not free
+  std::string straight_why;  // why straight back (the first candidate) is not possible
+  for (double S : {distance, 0.5 * distance}) {
+    if (S < 0.3) continue;
+    for (double f : {0.0, 0.5, -0.5, 1.0, -1.0}) {
+      const double kappa = f * max_kappa;
+      std::string why;
+      for (double s = 0.1; s <= S + 1e-9 && why.empty(); s += 0.1) {
+        double x, y, yaw;
+        arc.poseAt(s, -1, kappa, x, y, yaw);
+        why = check_pose(x, y, yaw);
+        if (!why.empty()) {
+          std::ostringstream ss;
+          ss.precision(1);
+          ss << std::fixed << why << " " << s << " m back";
+          why = ss.str();
+        }
+      }
+      if (straight_why.empty()) straight_why = why;
+      if (!why.empty()) continue;
+      startArcMove(st, -1, kappa, S, par_.ackermann_backout_speed);
+      backout_active_ = true;
+      std::ostringstream ss;
+      ss.precision(2);
+      ss << "BACKING OUT " << S << " m (steer " << std::atan(kappa * par_.ackermann_wheelbase) * 180.0 / M_PI
+         << " deg)";
+      setBackoutStatus(ss.str());
+      return;
+    }
+  }
+  refuse("no free space behind the vehicle (straight: " + straight_why + ")");
 }
 
 bool SANDO::planHybridAStar(const RobotState& A, const RobotState& G, vec_Vecf<3>& global_path) {
@@ -2393,17 +2569,23 @@ void SANDO::logGoalEvent(
 }
 
 void SANDO::setTerminalGoal(const RobotState& term_goal) {
-  // Ignore duplicate goals — the goal_sender re-publishes every 2s for reliability,
-  // but re-triggering YAWING clears the plan and stops the drone mid-flight.
-  if (terminal_goal_initialized_) {
-    RobotState current_gterm;
-    getGterm(current_gterm);
-    if ((current_gterm.pos - term_goal.pos).norm() < 0.1) return;  // same goal, skip
-  }
-
   // Get the state
   RobotState local_state;
   getState(local_state);
+
+  // Ignore duplicate goals — the goal_sender re-publishes every 2s for reliability,
+  // but re-triggering YAWING clears the plan and stops the drone mid-flight. A duplicate is
+  // accepted when the plan has ended (GOAL_REACHED) with the vehicle still short of the goal: a
+  // ground vehicle that stalled or slipped is then planned again from where it is.
+  if (terminal_goal_initialized_) {
+    RobotState current_gterm;
+    getGterm(current_gterm);
+    const bool stopped_short =
+        drone_status_ == DroneStatus::GOAL_REACHED &&
+        (local_state.pos - term_goal.pos).head<2>().norm() > par_.goal_radius;
+    if ((current_gterm.pos - term_goal.pos).norm() < 0.1 && !stopped_short) return;  // same goal, skip
+    if (stopped_short) logGoalEvent("RESEND (stopped short)", local_state, term_goal, term_goal.pos);
+  }
 
   // If the drone is already in TRAVELING or GOAL_SEEN state (i.e. mid-flight),
   // smoothly update the terminal goal without stopping.  The replanning timer
