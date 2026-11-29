@@ -96,19 +96,21 @@ def generate_launch_description():
     lidar_topic_arg = DeclareLaunchArgument(
         "lidar_topic",
         default_value="",
-        description="With state_odom_topic: the vehicle's lidar (sensor_msgs/PointCloud2, e.g. "
-        "/livox/lidar from livox_ros_driver2 with xfer_format 0). Starts global_mapper_ros "
+        description="With state_odom_topic: the vehicle's lidar as sensor_msgs/PointCloud2, e.g. "
+        "FAST-LIO2's /cloud_registered_body (AutoRally ar_onboard_launch.py lio:=true), or "
+        "/livox/lidar from livox_ros_driver2 with xfer_format 0. Starts global_mapper_ros "
         "(rover_global_mapper.yaml) feeding SANDO's map (sim_env hardware), and a levelled map "
         "frame (see base_link_height). Empty: no map",
     )
     lidar_frame_arg = DeclareLaunchArgument(
-        "lidar_frame", default_value="livox_frame",
-        description="frame_id of the lidar cloud",
+        "lidar_frame", default_value="body",
+        description="frame_id of the lidar cloud (FAST-LIO2's body; livox_frame for the raw driver)",
     )
     lidar_mount_arg = DeclareLaunchArgument(
-        "lidar_mount", default_value="0 0 0.15 0 0 0",
+        "lidar_mount", default_value="",
         description="lidar pose in base_link: 'x y z roll pitch yaw' [m, rad], published as a "
-        "static transform base_link -> lidar_frame. Empty: published elsewhere",
+        "static transform base_link -> lidar_frame. Empty (default): published elsewhere, as the "
+        "AutoRally state estimator does for body (LioX..LioYaw)",
     )
     base_link_height_arg = DeclareLaunchArgument(
         "base_link_height", default_value="0.15",
