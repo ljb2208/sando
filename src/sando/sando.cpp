@@ -2799,10 +2799,17 @@ void SANDO::updateMap(double current_time) {
       kdtree_map_.setInputCloud(pclptr_map_);
       kdtree_map_initialized_ = true;
       hgp_manager_.updateVecOccupied(pclptr_to_vec(pclptr_map_));
+    } else if (pclptr_map_) {
+      // An empty map (nothing occupied, or the mapper was cleared): forget the old obstacles,
+      // which the corridors would otherwise keep using. A fresh KD-tree finds no neighbours
+      // (setInputCloud refuses an empty cloud, with an error message)
+      std::lock_guard<std::mutex> lk(mtx_kdtree_map_);
+      kdtree_map_ = pcl::KdTreeFLANN<pcl::PointXYZ>();
+      hgp_manager_.updateVecOccupied(vec_Vec3f());
     } else {
       RCLCPP_WARN(
           rclcpp::get_logger("sando"),
-          "updateMap: member pclptr_map_ was null or empty; skipping KD-tree update");
+          "updateMap: member pclptr_map_ was null; skipping KD-tree update");
     }
   }
 
@@ -2816,10 +2823,17 @@ void SANDO::updateMap(double current_time) {
       // merge known into unknown vector
       hgp_manager_.updateVecUnknownOccupied(pclptr_to_vec(pclptr_unk_));
       hgp_manager_.insertVecOccupiedToVecUnknownOccupied();
+    } else if (pclptr_unk_) {
+      // No unknown space: the unknown + occupied vector is just the occupied one, and a fresh
+      // KD-tree finds no unknown neighbours
+      std::lock_guard<std::mutex> lk(mtx_kdtree_unk_);
+      kdtree_unk_ = pcl::KdTreeFLANN<pcl::PointXYZ>();
+      hgp_manager_.updateVecUnknownOccupied(vec_Vec3f());
+      hgp_manager_.insertVecOccupiedToVecUnknownOccupied();
     } else {
       RCLCPP_WARN(
           rclcpp::get_logger("sando"),
-          "updateMap: member pclptr_unk_ was null or empty; skipping KD‐tree update");
+          "updateMap: member pclptr_unk_ was null; skipping KD‐tree update");
     }
   }
 }
@@ -2874,10 +2888,17 @@ void SANDO::updateOccupancyMap(double current_time) {
       kdtree_map_.setInputCloud(pclptr_map_);
       kdtree_map_initialized_ = true;
       hgp_manager_.updateVecOccupied(pclptr_to_vec(pclptr_map_));
+    } else if (pclptr_map_) {
+      // An empty map (nothing occupied, or the mapper was cleared): forget the old obstacles,
+      // which the corridors would otherwise keep using. A fresh KD-tree finds no neighbours
+      // (setInputCloud refuses an empty cloud, with an error message)
+      std::lock_guard<std::mutex> lk(mtx_kdtree_map_);
+      kdtree_map_ = pcl::KdTreeFLANN<pcl::PointXYZ>();
+      hgp_manager_.updateVecOccupied(vec_Vec3f());
     } else {
       RCLCPP_WARN(
           rclcpp::get_logger("sando"),
-          "updateMap: member pclptr_map_ was null or empty; skipping KD-tree update");
+          "updateMap: member pclptr_map_ was null; skipping KD-tree update");
     }
   }
 }

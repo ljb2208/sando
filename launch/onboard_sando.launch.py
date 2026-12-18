@@ -639,7 +639,10 @@ def generate_launch_description():
                                 "cfg",
                                 "rover_global_mapper.yaml",
                             ),
-                            {"pose_type": "state", "global_frame": "map", "drone_frame": lidar_frame},
+                            {"pose_type": "state", "global_frame": "map", "drone_frame": lidar_frame,
+                             # a new ENU origin (e.g. the AutoRally estimator restarted) moves
+                             # map under the grid: the mapper clears it
+                             "origin_topic": "/local_origin"},
                         ],
                         remappings=[
                             ("depth_pointcloud_topic", lidar_topic),

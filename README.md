@@ -401,7 +401,10 @@ range). `base_link` → `body` comes from the state estimator (`LioX`..`LioYaw`)
 `lidar_topic:=/livox/lidar lidar_frame:=livox_frame lidar_mount:="0 0 0.3 0 0 0"` with the raw
 driver at `xfer_format` 0. Measure `base_link_height` and the lidar's pose on the car: an error of a
 few centimetres moves the ground towards the band. The map is 2.5-D: ground rising ahead of the car
-(a slope, a kerb) by more than `z_min` shows as an obstacle.
+(a slope, a kerb) by more than `z_min` shows as an obstacle. When the geodetic origin on
+`/local_origin` changes (the AutoRally estimator restarted and picked a new ENU origin), `map` has
+moved under the map, so `global_mapper_ros` (`origin_topic`) clears it and builds it again from the
+next scans; SANDO drops obstacles once the map it receives is empty.
 
 Limitations: the local corridors still inflate obstacles by a circle around the rover
 (`drone_bbox`), so gaps the footprint fits through can still be too narrow for a trajectory; and
