@@ -686,6 +686,13 @@ std::tuple<bool, bool> SANDO::replan(double last_replaning_computation_time, dou
   resetData();
   last_replan_attempted_ = false;
 
+  // The world frame moved under the plan: start again from the state (done here, between replans,
+  // so no plan in the old frame is appended afterwards)
+  if (frame_reset_requested_.exchange(false)) {
+    applyFrameReset();
+    return std::make_tuple(false, false);
+  }
+
   // Ackermann evasion: while an escape move is driven, do not replan; when it is done, resume
   // (heading back to the goal if the rover was parked there)
   // A back-out move (requested by a mission manager when the vehicle is stuck) is driven the same
@@ -717,7 +724,9 @@ std::tuple<bool, bool> SANDO::replan(double last_replaning_computation_time, dou
 
   // Check if we need to replan
   if (!checkReadyToReplan()) {
-    std::cout << bold << red << "Planner is not ready to replan" << reset << std::endl;
+    // (no goal, e.g. after a frame reset, is not worth a message every 10 ms)
+    if (terminal_goal_initialized_)
+      std::cout << bold << red << "Planner is not ready to replan" << reset << std::endl;
     return std::make_tuple(false, false);
   }
 
@@ -1754,6 +1763,56 @@ void SANDO::refuseBackout(const std::string& why) {
   backout_status_ = "BACKOUT REFUSED: " + why;
 }
 
+void SANDO::holdForFrameReset() { frame_hold_ = true; }
+
+void SANDO::requestFrameReset() {
+  std::lock_guard<std::mutex> lk(mtx_goal_reset_);
+  reset_goal_seq_ = goal_seq_;
+  frame_reset_requested_ = true;
+}
+
+void SANDO::applyFrameReset() {
+  std::lock_guard<std::mutex> lk_goal(mtx_goal_reset_);
+  // A goal received after the new-frame state is in the new frame: kept
+  const bool keep_goal = goal_seq_ != reset_goal_seq_ && terminal_goal_initialized_;
+  RobotState new_goal;
+  getGterm(new_goal);
+  RobotState st;
+  getState(st);
+  RobotState stop;
+  stop.setZero();
+  stop.pos = st.pos;
+  stop.yaw = st.yaw;
+  {
+    std::lock_guard<std::mutex> lk(mtx_plan_);
+    plan_.clear();
+    plan_.push_back(stop);
+  }
+  setA(stop);
+  setG(stop);
+  setGterm(stop);
+  p_hover_ = stop.pos;
+  terminal_goal_initialized_ = false;  // a goal in the old frame: wait for the new one
+  replanning_failure_count_ = 0;
+  {
+    std::lock_guard<std::mutex> lk(mtx_backout_);
+    if (backout_active_) {
+      backout_status_ = "BACKOUT CANCELLED";
+    } else if (backout_pending_ && backout_request_ > 0.0) {
+      backout_status_ = "BACKOUT REFUSED: world frame reset";
+    }
+    backout_pending_ = false;
+  }
+  evasion_active_ = backout_active_ = false;
+  changeDroneStatus(DroneStatus::GOAL_REACHED);
+  frame_hold_ = false;
+  std::cout << bold << yellow << "[frame] New world-frame origin: plan dropped, stopped at ("
+            << stop.pos.x() << ", " << stop.pos.y() << ")"
+            << (keep_goal ? "; planning again to the goal received since" : " until a new goal")
+            << reset << std::endl;
+  if (keep_goal) setTerminalGoalLocked(new_goal);  // from the state (GOAL_REACHED: full init)
+}
+
 std::string SANDO::getBackoutStatus() {
   std::lock_guard<std::mutex> lk(mtx_backout_);
   return backout_status_ + " #" + std::to_string(backout_seq_);
@@ -2342,6 +2401,20 @@ void SANDO::updateState(RobotState data) {
 // ----------------------------------------------------------------------------
 
 bool SANDO::getNextGoal(RobotState& next_goal) {
+  // The world frame moved (new origin): the plan is in the old frame, so hold where the vehicle
+  // is until the frame reset
+  if (frame_hold_) {
+    if (!state_initialized_) return false;
+    RobotState st;
+    getState(st);
+    next_goal.setZero();
+    next_goal.pos = st.pos;
+    next_goal.yaw = st.yaw;
+    previous_yaw_ = st.yaw;
+    globalGoalToLocal(next_goal);
+    return true;
+  }
+
   // Check if the planner is initialized.
   // During YAWING we only need state + terminal goal (no map required — just rotating in place).
   if (drone_status_ == DroneStatus::YAWING) {
@@ -2401,6 +2474,14 @@ bool SANDO::getNextGoal(RobotState& next_goal) {
     next_goal.dyaw = 0.0;
   }
 
+  globalGoalToLocal(next_goal);
+
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+
+void SANDO::globalGoalToLocal(RobotState& next_goal) const {
   // ---- Frame transform (global → local for MAVROS) ----
   if (par_.use_hardware && par_.provide_goal_in_global_frame && init_pose_set_) {
     // Convert position from global to local frame
@@ -2421,8 +2502,6 @@ bool SANDO::getNextGoal(RobotState& next_goal) {
     next_goal.yaw -= yaw_init_offset_;
     sando_utils::angle_wrap(next_goal.yaw);
   }
-
-  return true;
 }
 
 // ----------------------------------------------------------------------------
@@ -2571,6 +2650,12 @@ void SANDO::logGoalEvent(
 }
 
 void SANDO::setTerminalGoal(const RobotState& term_goal) {
+  std::lock_guard<std::mutex> lk(mtx_goal_reset_);
+  ++goal_seq_;
+  setTerminalGoalLocked(term_goal);
+}
+
+void SANDO::setTerminalGoalLocked(const RobotState& term_goal) {
   // Get the state
   RobotState local_state;
   getState(local_state);

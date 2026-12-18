@@ -45,6 +45,7 @@
 
 // ROS 2 messages
 #include <nav_msgs/msg/occupancy_grid.hpp>
+#include <sensor_msgs/msg/nav_sat_fix.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_msgs/msg/color_rgba.hpp>
@@ -233,6 +234,16 @@ class SANDO_NODE : public rclcpp::Node {
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_status_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_backout_status_;
   rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr sub_backout_;
+  // origin_topic: geodetic origin of the world frame (e.g. /local_origin from a GPS state
+  // estimator). When it changes, the frame moved under the plan: SANDO holds the vehicle, then
+  // starts again from the first state stamped after the change
+  rclcpp::Subscription<sensor_msgs::msg::NavSatFix>::SharedPtr sub_origin_;
+  void originCallback(const sensor_msgs::msg::NavSatFix& msg);
+  std::mutex mtx_frame_;
+  bool got_origin_ = false;
+  std::array<double, 3> last_origin_{};
+  bool awaiting_frame_state_ = false;
+  rclcpp::Time frame_change_time_;
   rclcpp::TimerBase::SharedPtr timer_tracked_obstacles_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_tracked_obstacles_;
 

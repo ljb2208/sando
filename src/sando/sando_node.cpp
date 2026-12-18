@@ -199,6 +199,15 @@ SANDO_NODE::SANDO_NODE() : Node("sando_node") {
         }
         sando_ptr_->requestBackout(m.data);
       });
+  const std::string origin_topic = this->declare_parameter("origin_topic", std::string(""));
+  if (!origin_topic.empty()) {
+    // Latched, as the estimator publishes it: the current origin arrives on (re)subscribing
+    sub_origin_ = this->create_subscription<sensor_msgs::msg::NavSatFix>(
+        origin_topic, rclcpp::QoS(1).reliable().transient_local(),
+        [this](const sensor_msgs::msg::NavSatFix& m) { originCallback(m); });
+    RCLCPP_INFO(this->get_logger(), "Starting again from the state when the origin on %s changes",
+                origin_topic.c_str());
+  }
   timer_status_ = this->create_wall_timer(
       200ms, std::bind(&SANDO_NODE::publishStatus, this), this->cb_group_mu_7_);
 
@@ -933,7 +942,45 @@ void SANDO_NODE::trajCallback(const dynus_interfaces::msg::DynTraj::SharedPtr ms
 
 // ----------------------------------------------------------------------------
 
+void SANDO_NODE::originCallback(const sensor_msgs::msg::NavSatFix& m) {
+  const std::array<double, 3> origin = {m.latitude, m.longitude, m.altitude};
+  if (!std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])) return;
+  {
+    std::lock_guard<std::mutex> lk(mtx_frame_);
+    if (!got_origin_ || origin == last_origin_) {
+      got_origin_ = true;  // the first origin: the plan is made in this frame from the start
+      last_origin_ = origin;
+      return;
+    }
+    last_origin_ = origin;
+    // hold before a state can request the reset (which ends the hold)
+    sando_ptr_->holdForFrameReset();
+    frame_change_time_ = this->now();
+    awaiting_frame_state_ = true;
+  }
+  RCLCPP_WARN(this->get_logger(),
+              "Origin changed to %.9f, %.9f, %.2f m: holding, the plan is in the old frame; starting "
+              "again from the first state in the new one",
+              origin[0], origin[1], origin[2]);
+}
+
+// ----------------------------------------------------------------------------
+
 void SANDO_NODE::stateCallback(const dynus_interfaces::msg::State::SharedPtr msg) {
+  // After an origin change, the first state stamped after it is in the new frame (a state from
+  // before, still in flight, is not)
+  bool frame_reset = false;
+  {
+    std::lock_guard<std::mutex> lk(mtx_frame_);
+    if (awaiting_frame_state_) {
+      const rclcpp::Time stamp(msg->header.stamp, frame_change_time_.get_clock_type());
+      if (stamp.nanoseconds() == 0 || stamp >= frame_change_time_) {
+        awaiting_frame_state_ = false;
+        frame_reset = true;
+      }
+    }
+  }
+
   if (par_.use_state_update) {
     RobotState current_state;
     current_state.setPos(msg->pos.x, msg->pos.y, msg->pos.z);
@@ -943,6 +990,10 @@ void SANDO_NODE::stateCallback(const dynus_interfaces::msg::State::SharedPtr msg
     quaternion2Euler(msg->quat, roll, pitch, yaw);
     current_state.setYaw(yaw);
     sando_ptr_->updateState(current_state);
+    if (frame_reset) {
+      sando_ptr_->requestFrameReset();
+      RCLCPP_WARN(this->get_logger(), "State in the new frame: plan dropped, waiting for a goal");
+    }
 
     // publish the state
     publishCurrentState(current_state);

@@ -404,7 +404,10 @@ few centimetres moves the ground towards the band. The map is 2.5-D: ground risi
 (a slope, a kerb) by more than `z_min` shows as an obstacle. When the geodetic origin on
 `/local_origin` changes (the AutoRally estimator restarted and picked a new ENU origin), `map` has
 moved under the map, so `global_mapper_ros` (`origin_topic`) clears it and builds it again from the
-next scans; SANDO drops obstacles once the map it receives is empty.
+next scans (it skips scans until TF is in the new frame); SANDO drops obstacles once the map it
+receives is empty. SANDO itself (`origin_topic`, set on a real vehicle) holds the vehicle when the
+origin changes, drops its plan and goal at the first state in the new frame, and plans again from
+there when a goal arrives (`waypoint_follower` sends it, converted with the new origin).
 
 Limitations: the local corridors still inflate obstacles by a circle around the rover
 (`drone_bbox`), so gaps the footprint fits through can still be too narrow for a trajectory; and

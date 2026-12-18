@@ -31,6 +31,7 @@ from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
 from sensor_msgs.msg import NavSatFix
 from std_msgs.msg import String
 
@@ -115,7 +116,9 @@ class WaypointFollower(Node):
         self.done = False
         self.proj = None
         self.pos = None
+        self.pos_after = None  # after an origin change: ignore states stamped before this
         self.sando_status = ""
+        self.status_time = None  # when sando_status last arrived
         self.goal_time = None  # when the current goal was last sent
 
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -138,6 +141,11 @@ class WaypointFollower(Node):
     def set_origin(self, lat, lon, alt, source):
         if self.proj is not None and self.proj.origin == (lat, lon, alt):
             return
+        if self.proj is not None:
+            # the frame moved (e.g. the estimator restarted): positions from before are in the old
+            # one, so wait for a state stamped after the change before choosing where to restart
+            self.pos = None
+            self.pos_after = self.get_clock().now()
         self.proj = LocalCartesian(lat, lon, alt)
         self.get_logger().info(f"ENU origin ({source}): {lat:.9f}, {lon:.9f}, {alt:.2f} m")
         if self.geo:  # the local coordinates moved: convert again and pick up from the vehicle
@@ -158,10 +166,23 @@ class WaypointFollower(Node):
         self.load(restart=True)
 
     def on_state(self, msg):
+        if self.pos_after is not None:
+            stamp = Time.from_msg(msg.header.stamp)
+            if stamp.nanoseconds != 0 and stamp < self.pos_after:
+                return  # still in the old frame
+            self.pos_after = None
         self.pos = (msg.pos.x, msg.pos.y)
 
     def on_sando_status(self, msg):
         self.sando_status = msg.data
+        self.status_time = self.get_clock().now()
+
+    def sando_reached(self):
+        """SANDO reports GOAL_REACHED for the goal last sent: a GOAL_REACHED from before it (e.g.
+        SANDO stopping after a frame reset) says nothing about that goal"""
+        return (self.sando_status == "GOAL_REACHED" and self.goal_time is not None
+                and self.status_time is not None
+                and (self.status_time - self.goal_time).nanoseconds * 1e-9 > 0.5)
 
     # ------------------------------------------------------------------ route
 
@@ -241,7 +262,7 @@ class WaypointFollower(Node):
             return
         d = math.dist(self.points[i], self.pos)
         if i + 1 == len(self.points) and (
-                d < self.goal_radius or (self.sando_status == "GOAL_REACHED" and d < self.switch_radius)):
+                d < self.goal_radius or (self.sando_reached() and d < self.switch_radius)):
             if self.loop and len(self.points) > 1:
                 self.send_goal(0)
             else:

@@ -332,6 +332,16 @@ class SANDO {
   /** @brief Answer a back-out request with a refusal without trying it (thread safe). */
   void refuseBackout(const std::string& why);
 
+  /** @brief The world frame got a new geodetic origin (e.g. a GPS state estimator restarted):
+   *  until the frame reset, getNextGoal() holds the vehicle at its state instead of following the
+   *  plan, which is in the old frame (thread safe). */
+  void holdForFrameReset();
+
+  /** @brief The state is in the new frame: at the next replan, drop the plan, A, G and the terminal
+   *  goal (all in the old frame), cancel a back-out or escape move, and stop at the state
+   *  (GOAL_REACHED) until a new goal arrives (thread safe). */
+  void requestFrameReset();
+
   /** @brief State of the last back-out request, "<state> #<request number>": state "IDLE",
    *  "BACKOUT REQUESTED", "BACKING OUT ...", "BACKOUT DONE", "BACKOUT REFUSED: <why>" or
    *  "BACKOUT CANCELLED". */
@@ -657,6 +667,16 @@ class SANDO {
   double backout_request_ = 0.0;
   std::string backout_status_ = "IDLE";
   int backout_seq_ = 0;          // requests so far
+  std::atomic<bool> frame_hold_{false};             // new origin: hold at the state
+  std::atomic<bool> frame_reset_requested_{false};  // state in the new frame: reset at next replan
+  void applyFrameReset();
+  // Serialises terminal goals with the frame reset, which keeps a goal that arrived after the
+  // new-frame state (counted by goal_seq_; reset_goal_seq_ = goal_seq_ when it was requested)
+  std::mutex mtx_goal_reset_;
+  uint64_t goal_seq_ = 0;
+  uint64_t reset_goal_seq_ = 0;
+  void setTerminalGoalLocked(const RobotState& term_goal);
+  void globalGoalToLocal(RobotState& goal) const;  // hardware: goal setpoints in the local frame
   double prev_dyaw_ = 0.0;                               // Previous dyaw
   double dyaw_filtered_ = 0.0;                           // Filtered dyaw
   PieceWisePol pwp_to_share_;                            // Piecewise polynomial to share

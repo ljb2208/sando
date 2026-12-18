@@ -298,6 +298,12 @@ def generate_launch_description():
         elif "sim_env" not in parameters:
             parameters["sim_env"] = ""
 
+        # A real vehicle's world frame is ENU about the estimator's /local_origin (as for the
+        # waypoint follower): when it changes (e.g. the AutoRally estimator restarted), SANDO's plan
+        # is in the old frame and is dropped
+        if state_odom_topic:
+            parameters["origin_topic"] = "/local_origin"
+
         # Override environment_assumption if provided
         if environment_assumption_override:
             parameters["environment_assumption"] = environment_assumption_override
