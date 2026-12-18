@@ -385,7 +385,7 @@ refused unless `ackermann_backout_without_map`. AutoRally's `mission_manager` us
 
 ```bash
 ros2 launch sando onboard_sando.launch.py vehicle:=ackermann state_odom_topic:=/pose waypoints:=true \
-    lidar_topic:=/cloud_registered_body base_link_height:=0.15
+    lidar_topic:=/cloud_registered_body base_link_height:=0.15 ackermann_wheelbase:=0.57785
 ```
 
 Without `lidar_topic` SANDO plans in an empty map (`sim_env` `rviz_only`) and `map` → `odom` is the

@@ -153,6 +153,13 @@ def generate_launch_description():
         default_value="",
         description="Override v_max from config. Empty string uses value from config file.",
     )
+    ackermann_wheelbase_arg = DeclareLaunchArgument(
+        "ackermann_wheelbase",
+        default_value="",
+        description="vehicle:=ackermann: override ackermann_wheelbase [m] from "
+        "sando_ackermann.yaml (the simulated rover's 0.5), e.g. 0.57785 for AutoRally. Empty "
+        "string uses the config value",
+    )
     hover_avoidance_enabled_arg = DeclareLaunchArgument(
         "hover_avoidance_enabled",
         default_value="",
@@ -224,6 +231,7 @@ def generate_launch_description():
         odom_topic = LaunchConfiguration("odom_topic").perform(context)
         odom_frame_id = LaunchConfiguration("odom_frame_id").perform(context)
         v_max_override = LaunchConfiguration("v_max").perform(context)
+        ackermann_wheelbase_override = LaunchConfiguration("ackermann_wheelbase").perform(context)
         hover_avoidance_enabled_override = LaunchConfiguration(
             "hover_avoidance_enabled"
         ).perform(context)
@@ -274,6 +282,9 @@ def generate_launch_description():
             urdf_path = PathJoinSubstitution(
                 [FindPackageShare("sando"), "urdf", "rover.urdf.xacro"]
             )
+            # The real car's geometry (the simulated rover's stays in the URDF and config)
+            if ackermann_wheelbase_override:
+                parameters["ackermann_wheelbase"] = float(ackermann_wheelbase_override)
 
         # Override sim_env if provided (hardware configs may not have sim_env)
         if sim_env_override:
@@ -764,6 +775,7 @@ def generate_launch_description():
             map_size_z_arg,
             odometry_topic_arg,
             v_max_arg,
+            ackermann_wheelbase_arg,
             hover_avoidance_enabled_arg,
             ignore_other_trajs_arg,
             skip_initial_yawing_arg,
