@@ -303,6 +303,12 @@ def generate_launch_description():
         # is in the old frame and is dropped
         if state_odom_topic:
             parameters["origin_topic"] = "/local_origin"
+            # A GPS-referenced ENU frame: the vehicle can start far from the origin (the AutoRally
+            # estimator keeps one origin per test site, up to SiteRadius 2 km from the start), so
+            # the map bounds (A must be inside, and the solvers' box constraints) are widened from
+            # the simulators' +-200 m
+            for k, v in (("x_min", -5000.0), ("x_max", 5000.0), ("y_min", -5000.0), ("y_max", 5000.0)):
+                parameters[k] = v
 
         # Override environment_assumption if provided
         if environment_assumption_override:
