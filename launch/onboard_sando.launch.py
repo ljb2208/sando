@@ -315,6 +315,15 @@ def generate_launch_description():
         elif "sim_env" not in parameters:
             parameters["sim_env"] = ""
 
+        # The plan check (sando_ackermann.yaml) stops for the hazards the terrain map saw, not for
+        # the unseen ground near the vehicle it also blocks (the planner's concern: driving on
+        # slowly is how it gets seen). The voxel map's points are its voxels' lower corners
+        if state_odom_topic and lidar_topic and terrain_map:
+            parameters["ackermann_plan_check_topic"] = "obstacle_grid"
+        elif (state_odom_topic and lidar_topic) or parameters.get("sim_env") == "gazebo":
+            # (the Gazebo rover in run_sim.py maps with it too)
+            parameters["ackermann_plan_check_corner_cells"] = 0.3  # rover_global_mapper.yaml
+
         # A real vehicle's world frame is ENU about the estimator's /local_origin (as for the
         # waypoint follower): when it changes (e.g. the AutoRally estimator restarted), SANDO's plan
         # is in the old frame and is dropped

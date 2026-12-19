@@ -63,6 +63,13 @@ struct Parameters {
   bool ackermann_backout_without_map{false};    // allow back-outs with no obstacle map (rviz_only)
   double ackermann_evasion_horizon{3.0};        // [s] threat look-ahead
   double ackermann_evasion_margin{0.3};         // [m] clearance (beyond the footprint) to keep
+  bool ackermann_plan_check{true};              // check the plan being driven against new maps
+  double ackermann_plan_check_margin{-0.1};     // [m] footprint growth for it (< 0: shrink)
+  double ackermann_plan_check_lead{1.0};        // [s] of speed added to the braking distance
+  double ackermann_stop_clearance{0.3};         // [m] stop this far before the obstacle
+  double ackermann_stop_decel_max{3.0};         // [m/s^2] hardest braking for such a stop
+  std::string ackermann_plan_check_topic;       // obstacles for it ("": occupancy_grid)
+  double ackermann_plan_check_corner_cells{0.0};  // [m] > 0: points at cells' lower corners
   bool provide_goal_in_global_frame;
   bool state_already_in_global_frame;
   bool use_hardware;

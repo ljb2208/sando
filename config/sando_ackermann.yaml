@@ -38,6 +38,31 @@ sando_node:
     ackermann_evasion_horizon: 3.0        # [s] threat look-ahead
     ackermann_evasion_margin: 0.3         # [m] clearance beyond the footprint circle to keep
 
+    # --- Plan check: the plan being driven, against every new map (20 Hz, beside the replanning).
+    #     A plan is only checked when it is made, so an obstacle that appears on it later (a person
+    #     stepping out, a wall seen late) would be driven into. Within the braking distance (a_max)
+    #     plus lead seconds of speed plus the clearance, the vehicle stops along its plan, its front
+    #     clearance before the obstacle; further away, it replans (also near the goal, where it otherwise does not), and
+    #     a new trajectory that the check would stop is not driven ---
+    ackermann_plan_check: true
+    ackermann_plan_check_margin: -0.1     # [m] footprint growth: negative, a point must be this far
+                                          #     inside the body. The planner keeps its own margin
+                                          #     loosely (it passes within a cell of blocked cells, as
+                                          #     the maps' extra blocked cells allow:
+                                          #     both sides of a step, hole_margin round a hole); a
+                                          #     stricter check stops it there
+    ackermann_plan_check_lead: 1.0        # [s]
+    ackermann_stop_clearance: 0.3         # [m] from the body (to the point found)
+    ackermann_stop_decel_max: 3.0         # [m/s^2] hardest braking when the obstacle is close: no
+                                          #     more than the vehicle can brake (fake_sim brakes at
+                                          #     a_max at most)
+    ackermann_plan_check_topic: ""        # obstacles to check against ("": occupancy_grid); with
+                                          #     terrain_map:=true onboard_sando sets obstacle_grid,
+                                          #     the hazards it saw without the unseen ground it blocks
+    ackermann_plan_check_corner_cells: 0.0  # [m] > 0: the obstacle points are the lower corners of
+                                          #     cells this size (the voxel map, on a real vehicle or
+                                          #     the Gazebo rover: onboard_sando sets 0.3)
+
     # --- Back-out: reverse moves on request (backout_request, e.g. the mission manager's stall
     #     recovery), straight or arced, clear of mapped obstacles ---
     ackermann_backout_speed: 0.5          # [m/s]

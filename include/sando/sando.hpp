@@ -53,6 +53,8 @@ using ConstraintBlocks =
 
 enum DroneStatus { YAWING = 0, TRAVELING = 1, GOAL_SEEN = 2, GOAL_REACHED = 3, HOVER_AVOIDING = 4 };
 
+struct PlanObstacleGrid;  // obstacle points for the Ackermann plan check (sando.cpp)
+
 class SANDO {
  public:
   // Methods
@@ -267,6 +269,38 @@ class SANDO {
    *  evasion_active_ (no replanning until it is driven). */
   void startArcMove(const RobotState& st, int dir, double kappa, double S, double v_peak = 0.0);
 
+  /** @brief Ackermann plan check (its own 20 Hz timer, so a long solve does not delay it): the plan
+   *  being driven,
+   *  pose by pose, against the latest obstacle cloud (footprint grown by
+   *  ackermann_plan_check_margin; points the vehicle already touches at the plan's start are
+   *  ignored, so it can move away from them). Plans are only checked when they are made, so an
+   *  obstacle that appears on one afterwards (in space seen free before) would be driven into:
+   *  within the braking distance plus ackermann_plan_check_lead of speed, the plan is replaced by
+   *  a stop along its own path ackermann_stop_clearance before the obstacle (stopAlongPlan);
+   *  further away, replanning is forced (plan_conflict_), as it is otherwise skipped near the goal.
+   *  Returns true when it replaced the plan. */
+  bool checkPlanAgainstMap();
+
+  /** @brief Ackermann plan check: whether a new trajectory (goal_setpoints_, from A) reaches an
+   *  obstacle within the distance at which checkPlanAgainstMap would stop the vehicle (then
+   *  appendToPlan rejects it). */
+  bool newPlanBlocked();
+
+  /** @brief Ackermann: setpoints every dc that follow plan's path from its front and come to rest
+   *  within s_stop of it (sooner where the plan reverses or ends), braking from speed v0 at the
+   *  constant deceleration that stops there, at most ackermann_stop_decel_max (it stops later
+   *  when that is not enough), and slower where the path's curvature needs it
+   *  (ackermann_max_lateral_accel, reached braking at a_max). decel returns the constant
+   *  deceleration that sets the end point; curvature can brake harder locally, up to
+   *  ackermann_stop_decel_max. */
+  std::deque<RobotState> stopAlongPlan(
+      const std::deque<RobotState>& plan, double s_stop, double v0, double& decel) const;
+
+  /** @brief Ackermann plan check: the obstacles it checks against, in 2-D (the occupancy cloud,
+   *  or the cloud on ackermann_plan_check_topic when that is set: a mapper's hazards without the
+   *  unseen ground it also blocks); points in the planning band [z_min, z_max] count. */
+  void updatePlanCheckGrid(const pcl::PointCloud<pcl::PointXYZ>::ConstPtr& cloud);
+
   /** @brief Ackermann: start (or cancel) a requested back-out move; replan thread. */
   void processBackoutRequest(double current_time);
   void setBackoutStatus(const std::string& s);
@@ -343,8 +377,8 @@ class SANDO {
   void requestFrameReset();
 
   /** @brief State of the last back-out request, "<state> #<request number>": state "IDLE",
-   *  "BACKOUT REQUESTED", "BACKING OUT ...", "BACKOUT DONE", "BACKOUT REFUSED: <why>" or
-   *  "BACKOUT CANCELLED". */
+   *  "BACKOUT REQUESTED", "BACKING OUT ...", "BACKOUT DONE", "BACKOUT REFUSED: <why>",
+   *  "BACKOUT STOPPED: <why>" (the plan check cut the move short) or "BACKOUT CANCELLED". */
   std::string getBackoutStatus();
 
   /** @brief Whether the last replan() call planned (true) or was skipped (false): not ready, no
@@ -659,6 +693,21 @@ class SANDO {
   bool planned_leg_reverse_ = false;     // direction of the local plan being solved/appended
   double planned_leg_start_yaw_ = 0.0;   // vehicle heading at its A
   double hybrid_astar_time_ms_ = 0.0;
+  // Ackermann plan check (checkPlanAgainstMap, on its own timer thread)
+  std::mutex mtx_plan_check_grid_;
+  std::shared_ptr<const PlanObstacleGrid> plan_check_grid_;      // latest obstacle cloud, 2-D
+  std::chrono::steady_clock::time_point last_plan_check_log_{};  // check thread
+  std::chrono::steady_clock::time_point last_new_plan_log_{};    // replan thread
+  std::atomic<bool> plan_conflict_{false};     // an obstacle on the plan, beyond stopping range
+  std::atomic<bool> stop_plan_active_{false};  // the plan is a stop installed by the plan check
+  double stop_plan_decel_ = 0.0;               // the deceleration that set its end (check thread)
+  std::atomic<int> plan_check_stops_{0};       // stops installed so far
+  int stops_at_move_start_ = 0;                // plan_check_stops_ when an arc move started
+  // Plan version (under mtx_plan_): every replacement of plan_ increments it. A replan appends only
+  // onto the version it took A from, and the plan check installs a stop only over the version it
+  // checked
+  uint64_t plan_gen_ = 0;
+  uint64_t plan_gen_at_A_ = 0;   // replan thread
   bool evasion_active_ = false;  // Ackermann: an escape move is being driven (no replanning)
   int evasion_count_ = 0;
   bool backout_active_ = false;  // the escape move being driven is a requested back-out

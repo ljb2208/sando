@@ -12,6 +12,7 @@
 #include <deque>
 #include <unordered_set>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 
 using namespace sando;
@@ -65,6 +66,96 @@ struct ArcMove {
 // Moves start from the vehicle's state, at moderate acceleration and speed
 ArcMove arcMoveFrom(const RobotState& st, double a_max, double v_max) {
   return ArcMove{st.pos[0], st.pos[1], st.yaw, std::min(a_max, 2.0), std::min(v_max, 1.5)};
+}
+
+}  // namespace
+
+// Ackermann plan check: the obstacle points of the planning band in 2-D (duplicates over the
+// band's heights merged), bucketed for footprint queries. Immutable once built, so a check can
+// keep pointers to its points.
+struct PlanObstacleGrid {
+  static constexpr double kBucket = 0.5;  // [m]
+  std::unordered_map<int64_t, std::vector<Eigen::Vector2d>> buckets;
+  uint64_t stamp = 0;  // the cloud's (pcl: microseconds)
+
+  static int64_t key(int64_t ix, int64_t iy) { return (ix << 32) ^ (iy & 0xffffffff); }
+  static int64_t cell(double v, double res) { return static_cast<int64_t>(std::floor(v / res)); }
+
+  // Calls f on every point within the square of half-size r about (x, y); stops when f returns true
+  template <class F>
+  void forEachNear(double x, double y, double r, F f) const {
+    for (int64_t ix = cell(x - r, kBucket); ix <= cell(x + r, kBucket); ++ix)
+      for (int64_t iy = cell(y - r, kBucket); iy <= cell(y + r, kBucket); ++iy) {
+        const auto it = buckets.find(key(ix, iy));
+        if (it == buckets.end()) continue;
+        for (const auto& p : it->second)
+          if (f(p)) return;
+      }
+  }
+};
+
+namespace {
+
+// The first point of g inside the rectangle of half-sizes hl x hw centred at (x, y) along yaw, not
+// in ignore (nullptr if none); with all set, every such point is added to ignore instead
+const Eigen::Vector2d* footprintHit(
+    const PlanObstacleGrid& g,
+    double x,
+    double y,
+    double yaw,
+    double hl,
+    double hw,
+    std::unordered_set<const Eigen::Vector2d*>& ignore,
+    bool all = false) {
+  const double c = std::cos(yaw), s = std::sin(yaw);
+  const Eigen::Vector2d* hit = nullptr;
+  g.forEachNear(x, y, std::hypot(hl, hw), [&](const Eigen::Vector2d& p) {
+    const double dx = p.x() - x, dy = p.y() - y;
+    if (std::fabs(c * dx + s * dy) > hl || std::fabs(-s * dx + c * dy) > hw) return false;
+    if (all) {
+      ignore.insert(&p);
+      return false;
+    }
+    if (ignore.count(&p)) return false;
+    hit = &p;
+    return true;
+  });
+  return hit;
+}
+
+// The first pose of a plan (setpoints with the Ackermann heading in yaw) whose footprint holds an
+// obstacle point, sampled every `step` of path length; points inside the footprint at the plan's
+// first pose are ignored (the vehicle already touches them: moving away from them is allowed)
+struct PlanConflict {
+  bool found = false;
+  double s = 0.0;  // [m] path length from the plan's first pose
+  Eigen::Vector2d at = Eigen::Vector2d::Zero();
+};
+
+template <class Plan>
+PlanConflict findPlanConflict(
+    const Plan& plan, const PlanObstacleGrid& g, double hl, double hw, double step) {
+  PlanConflict c;
+  if (plan.empty() || g.buckets.empty()) return c;
+  std::unordered_set<const Eigen::Vector2d*> ignore;
+  const auto& p0 = plan.front();
+  footprintHit(g, p0.pos.x(), p0.pos.y(), p0.yaw, hl, hw, ignore, true);
+  double s = 0.0, s_sampled = 0.0;
+  Eigen::Vector2d prev = p0.pos.template head<2>();
+  for (size_t i = 1; i < plan.size(); ++i) {
+    const Eigen::Vector2d p = plan[i].pos.template head<2>();
+    s += (p - prev).norm();
+    prev = p;
+    if (s - s_sampled < step && i + 1 < plan.size()) continue;
+    s_sampled = s;
+    if (const auto* hit = footprintHit(g, p.x(), p.y(), plan[i].yaw, hl, hw, ignore)) {
+      c.found = true;
+      c.s = s;
+      c.at = *hit;
+      return c;
+    }
+  }
+  return c;
 }
 
 }  // namespace
@@ -275,8 +366,9 @@ bool SANDO::needReplan(
         DroneStatus::GOAL_SEEN);  // This triggers to use the hard final state constraint
   }
 
+  // (unless the plan check found an obstacle on the plan, which only replanning avoids)
   if (drone_status_ == DroneStatus::GOAL_SEEN &&
-      dist_from_last_plan_state_to_term_G < par_.goal_radius)
+      dist_from_last_plan_state_to_term_G < par_.goal_radius && !plan_conflict_)
     return false;
 
   return true;
@@ -325,6 +417,13 @@ bool SANDO::findAandAtime(
 
     // Get A
     mtx_plan_.lock();
+    plan_size = plan_.size();  // (the goal timer may have taken setpoints since)
+    if (plan_size == 0) {
+      mtx_plan_.unlock();
+      return false;
+    }
+    if (k_value_ > plan_size - 1) k_value_ = plan_size - 1;
+    plan_gen_at_A_ = plan_gen_;
     A = plan_[plan_size - 1 - k_value_];
     if (par_.isAckermann()) A.yaw = headingAtPlanIndex(plan_size - 1 - k_value_);
     mtx_plan_.unlock();
@@ -338,6 +437,8 @@ bool SANDO::findAandAtime(
     // Get state
     getState(A);
     A_time = current_time;
+    std::lock_guard<std::mutex> lk(mtx_plan_);
+    plan_gen_at_A_ = plan_gen_;
   }
 
   // Check if A is within the map (especially for z)
@@ -709,7 +810,10 @@ std::tuple<bool, bool> SANDO::replan(double last_replaning_computation_time, dou
       evasion_active_ = false;
       if (backout_active_) {
         backout_active_ = false;
-        setBackoutStatus("BACKOUT DONE");
+        // (cut short when the plan check stopped it for an obstacle on the move)
+        setBackoutStatus(
+            plan_check_stops_ != stops_at_move_start_ ? "BACKOUT STOPPED: obstacle on the move"
+                                                      : "BACKOUT DONE");
       }
       RobotState st, g_term;
       getState(st);
@@ -1008,6 +1112,17 @@ bool SANDO::planLocalTrajectory(vec_Vecf<3>& global_path, double last_replaning_
   // each segment for the heading-cone constraints
   if (par_.isAckermann()) {
     local_A.vel[2] = local_A.accel[2] = local_A.jerk[2] = 0.0;
+    // A plan-check stop can brake harder than a_max; the solvers fix A's acceleration and bound
+    // it by a_max, so from such an A every attempt would fail: start within the bound
+    Eigen::Vector3d& a0 = local_A.accel;
+    const double am = par_.a_max;
+    if (par_.dynamic_constraint_type == "L2") {
+      if (a0.norm() > am) a0 *= am / a0.norm();
+    } else if (par_.dynamic_constraint_type == "L1") {
+      if (a0.lpNorm<1>() > am) a0 *= am / a0.lpNorm<1>();
+    } else {
+      for (int i = 0; i < 3; ++i) a0[i] = std::clamp(a0[i], -am, am);
+    }
     local_E.vel[2] = local_E.accel[2] = local_E.jerk[2] = 0.0;
     heading_refs_ = computeHeadingReferences(local_A, global_path);
     planned_leg_reverse_ = ackermann_leg_reverse_;
@@ -1716,6 +1831,291 @@ bool SANDO::checkGroundEvasion(double current_time) {
   return true;
 }
 
+// Ackermann plan check ---------------------------------------------------------------------------
+
+void SANDO::updatePlanCheckGrid(const pcl::PointCloud<pcl::PointXYZ>::ConstPtr& cloud) {
+  if (!par_.isAckermann() || !par_.ackermann_plan_check || !cloud) return;
+  auto g = std::make_shared<PlanObstacleGrid>();
+  g->stamp = cloud->header.stamp;
+  // Points at their cells' lower corners (the voxel mapper's): to the cells' centres
+  const float shift =
+      static_cast<float>(0.5 * std::max(0.0, par_.ackermann_plan_check_corner_cells));
+  std::unordered_set<int64_t> columns;  // one point per 5 cm column (the cloud repeats heights)
+  for (const auto& pt : cloud->points) {
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || pt.z < par_.z_min || pt.z > par_.z_max)
+      continue;
+    const float x = pt.x + shift, y = pt.y + shift;
+    const int64_t col =
+        PlanObstacleGrid::key(PlanObstacleGrid::cell(x, 0.05), PlanObstacleGrid::cell(y, 0.05));
+    if (!columns.insert(col).second) continue;
+    g->buckets[PlanObstacleGrid::key(
+                   PlanObstacleGrid::cell(x, PlanObstacleGrid::kBucket),
+                   PlanObstacleGrid::cell(y, PlanObstacleGrid::kBucket))]
+        .emplace_back(x, y);
+  }
+  std::lock_guard<std::mutex> lk(mtx_plan_check_grid_);
+  // (map callbacks can run in parallel: never replace a newer cloud by one up to 1 s older; a
+  // bigger step back is the clock stepping, and the new cloud is taken)
+  if (plan_check_grid_ && g->stamp != 0 && g->stamp < plan_check_grid_->stamp &&
+      g->stamp + 1000000 > plan_check_grid_->stamp)
+    return;
+  plan_check_grid_ = std::move(g);
+}
+
+namespace {
+constexpr double kPlanCheckStep = 0.1;  // [m] path length between the poses checked
+
+// Where to stop for a conflict found at path length s: ackermann_stop_clearance before the body's
+// front reaches the point. The point is found when it is margin inside the grown footprint (or
+// -margin inside the body), up to a check step after it entered it
+double stopBefore(const Parameters& par, double s) {
+  return s - par.ackermann_stop_clearance + par.ackermann_plan_check_margin - kPlanCheckStep;
+}
+
+// Path length within which an obstacle on the plan makes the vehicle stop now: braking at a_max
+// from speed v to the point above, plus lead seconds at v
+double stopReach(const Parameters& par, double v) {
+  return v * v / (2.0 * std::max(par.a_max, 0.1)) + v * par.ackermann_plan_check_lead +
+         (0.0 - stopBefore(par, 0.0));
+}
+}  // namespace
+
+bool SANDO::checkPlanAgainstMap() {
+  if (!par_.isAckermann() || !par_.ackermann_plan_check || !state_initialized_ || frame_hold_)
+    return false;
+  const auto now = std::chrono::steady_clock::now();
+
+  std::shared_ptr<const PlanObstacleGrid> grid;
+  {
+    std::lock_guard<std::mutex> lk(mtx_plan_check_grid_);
+    grid = plan_check_grid_;
+  }
+  std::deque<RobotState> plan;
+  uint64_t gen;
+  {
+    std::lock_guard<std::mutex> lk(mtx_plan_);
+    plan = plan_;
+    gen = plan_gen_;
+  }
+  if (plan.size() < 2 || !grid) {
+    plan_conflict_ = false;
+    if (!grid && plan.size() >= 2 && now - last_plan_check_log_ > std::chrono::seconds(10)) {
+      last_plan_check_log_ = now;
+      std::cout << bold << red << "[plan check] no obstacles received yet"
+                << (par_.ackermann_plan_check_topic.empty()
+                        ? std::string(" (occupancy_grid)")
+                        : " on " + par_.ackermann_plan_check_topic)
+                << ": the plan is not checked" << reset << std::endl;
+    }
+    return false;
+  }
+
+  const double m = par_.ackermann_plan_check_margin;
+  const double hl = 0.5 * par_.ackermann_footprint[0] + m,
+               hw = 0.5 * par_.ackermann_footprint[1] + m;
+  const PlanConflict c = findPlanConflict(plan, *grid, hl, hw, kPlanCheckStep);
+  plan_conflict_ = false;
+  if (!c.found) return false;
+
+  RobotState st;
+  getState(st);
+  const double v0 = std::max(plan.front().vel.head<2>().norm(), st.vel.head<2>().norm());
+  const bool log_now = now - last_plan_check_log_ > std::chrono::seconds(2);
+  if (c.s > stopReach(par_, v0)) {
+    // Far enough for a new plan to go around it
+    plan_conflict_ = true;
+    if (log_now) {
+      last_plan_check_log_ = now;
+      std::cout << yellow << std::fixed << std::setprecision(2)
+                << "[plan check] obstacle on the plan " << c.s << " m ahead at (" << c.at.x()
+                << ", " << c.at.y() << "): replanning" << reset << std::defaultfloat << std::endl;
+    }
+    return false;
+  }
+  // Already stopping as hard as allowed: nothing better to do
+  if (stop_plan_active_ && stop_plan_decel_ >= par_.ackermann_stop_decel_max - 1e-6) return false;
+
+  double decel = 0.0;
+  std::deque<RobotState> stop =
+      stopAlongPlan(plan, std::max(0.0, stopBefore(par_, c.s)), v0, decel);
+  {
+    std::lock_guard<std::mutex> lk(mtx_plan_);
+    // Replaced since the copy (a new trajectory, a new goal): check that one instead, next time
+    if (plan_gen_ != gen || plan_.size() > plan.size() || stop.empty()) return false;
+    // getNextGoal may have sent setpoints since the copy (it only takes them off the front)
+    const size_t sent = plan.size() - plan_.size();
+    for (size_t k = 0; k < sent && stop.size() > 1; ++k) stop.pop_front();
+    plan_ = std::move(stop);
+    ++plan_gen_;
+    stop_plan_active_ = true;
+    ++plan_check_stops_;  // (with the plan: a back-out started after it does not count it)
+  }
+  stop_plan_decel_ = decel;
+  last_plan_check_log_ = now;
+  std::cout << bold << yellow << std::fixed << std::setprecision(2) << "[plan check] #"
+            << plan_check_stops_.load() << ": obstacle on the plan " << c.s << " m ahead at ("
+            << c.at.x() << ", " << c.at.y() << ") at " << v0 << " m/s: stopping (braking " << decel
+            << " m/s^2)" << reset << std::defaultfloat << std::endl;
+  return true;
+}
+
+bool SANDO::newPlanBlocked() {
+  if (!par_.isAckermann() || !par_.ackermann_plan_check || goal_setpoints_.size() < 2) return false;
+  std::shared_ptr<const PlanObstacleGrid> grid;
+  {
+    std::lock_guard<std::mutex> lk(mtx_plan_check_grid_);
+    grid = plan_check_grid_;
+  }
+  if (!grid) return false;
+  const double m = par_.ackermann_plan_check_margin;
+  const double hl = 0.5 * par_.ackermann_footprint[0] + m,
+               hw = 0.5 * par_.ackermann_footprint[1] + m;
+  const PlanConflict c = findPlanConflict(goal_setpoints_, *grid, hl, hw, kPlanCheckStep);
+  if (!c.found) return false;
+  // The fastest it would drive before the obstacle
+  double v = 0.0, s = 0.0;
+  for (size_t i = 0; i < goal_setpoints_.size(); ++i) {
+    if (i > 0) s += (goal_setpoints_[i].pos - goal_setpoints_[i - 1].pos).head<2>().norm();
+    if (s > c.s) break;
+    v = std::max(v, goal_setpoints_[i].vel.head<2>().norm());
+  }
+  if (c.s > stopReach(par_, v)) {
+    plan_conflict_ = true;  // accepted for now, replanned before it gets there
+    return false;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last_new_plan_log_ > std::chrono::seconds(2)) {
+    last_new_plan_log_ = now;
+    std::cout << yellow << std::fixed << std::setprecision(2)
+              << "[plan check] new trajectory reaches an obstacle " << c.s
+              << " m from its start at (" << c.at.x() << ", " << c.at.y() << "): rejected" << reset
+              << std::defaultfloat << std::endl;
+  }
+  return true;
+}
+
+std::deque<RobotState> SANDO::stopAlongPlan(
+    const std::deque<RobotState>& plan, double s_stop, double v0, double& decel) const {
+  std::deque<RobotState> out;
+  const size_t n = plan.size();
+  RobotState rest = plan.front();
+  rest.vel.setZero();
+  rest.accel.setZero();
+  rest.jerk.setZero();
+  rest.dyaw = 0.0;
+  decel = 0.0;
+  if (n < 2 || v0 < 0.05) {
+    out.push_back(rest);
+    return out;
+  }
+
+  // Path length at each setpoint; stop no later than where the plan reverses (it stops there):
+  // where its velocity turns against the previous one, past the near-zero speeds of the cusp
+  std::vector<double> S(n, 0.0);
+  for (size_t i = 1; i < n; ++i) S[i] = S[i - 1] + (plan[i].pos - plan[i - 1].pos).head<2>().norm();
+  double s_end = std::min(s_stop, S.back());
+  Eigen::Vector2d prev_dir = Eigen::Vector2d::Zero();
+  for (size_t i = 0; i < n; ++i) {
+    const Eigen::Vector2d v = plan[i].vel.head<2>();
+    if (v.norm() < 0.05) continue;
+    if (!prev_dir.isZero() && v.dot(prev_dir) < 0.0) {
+      s_end = std::min(s_end, S[i]);
+      break;
+    }
+    prev_dir = v.normalized();
+  }
+
+  // Speed over path length on a fine grid: braking from v0 at the constant deceleration that
+  // stops at s_end (at most ackermann_stop_decel_max), never faster than the path's curvature
+  // allows (that limit approached braking at a_max), and never braking harder than the maximum
+  const double d_max = par_.ackermann_stop_decel_max;
+  const double d_stop = std::min(d_max, v0 * v0 / (2.0 * std::max(s_end, 1e-3)));
+  decel = d_stop;
+  const double s_max = std::min(v0 * v0 / (2.0 * d_stop), S.back());
+  const double a_lat = std::max(par_.ackermann_max_lateral_accel, 0.1);
+  const double ds = 0.01;
+  const int m = std::max(1, static_cast<int>(std::ceil(s_max / ds)));
+  std::vector<double> sg(m + 1), cap(m + 1), v(m + 1);
+  // Setpoint index whose segment holds path length s (searching on from j)
+  auto segment = [&](double s, size_t j) {
+    while (j + 2 < n && S[j + 1] < s) ++j;
+    return j;
+  };
+  size_t j = 0;
+  for (int i = 0; i <= m; ++i) {
+    sg[i] = std::min(i * ds, s_max);
+    j = segment(sg[i], j);
+    const double vp = plan[j].vel.head<2>().norm();
+    const double kappa = vp > 0.2 ? std::fabs(plan[j].dyaw) / vp : 0.0;  // dyaw = kappa * v
+    cap[i] = kappa > 1e-3 ? std::sqrt(a_lat / kappa) : 1e9;
+  }
+  const double a_cap = std::max(par_.a_max, 0.1);
+  for (int i = m - 1; i >= 0; --i)
+    cap[i] =
+        std::min(cap[i], std::sqrt(cap[i + 1] * cap[i + 1] + 2.0 * a_cap * (sg[i + 1] - sg[i])));
+  v[0] = v0;
+  for (int i = 1; i <= m; ++i) {
+    const double brake = std::sqrt(std::max(v0 * v0 - 2.0 * d_stop * sg[i], 0.0));
+    const double hardest =
+        std::sqrt(std::max(v[i - 1] * v[i - 1] - 2.0 * d_max * (sg[i] - sg[i - 1]), 0.0));
+    v[i] = std::max(std::min({brake, cap[i], v[i - 1]}), hardest);
+  }
+  v[m] = 0.0;  // (at the end of the plan when it is shorter than the braking distance)
+
+  // A setpoint at path length s, speed vs and tangential acceleration at (negative: braking),
+  // with the yaw rate and normal acceleration of the path's curvature at that speed
+  Eigen::Vector2d tangent =
+      prev_dir.isZero() ? Eigen::Vector2d(std::cos(plan.front().yaw), std::sin(plan.front().yaw))
+                        : Eigen::Vector2d(plan.front().vel.head<2>().normalized());
+  if (plan.front().vel.head<2>().norm() < 0.05 && !prev_dir.isZero()) {
+    for (size_t i = 0; i < n; ++i)
+      if (plan[i].vel.head<2>().norm() >= 0.05) {
+        tangent = plan[i].vel.head<2>().normalized();
+        break;
+      }
+  }
+  j = 0;
+  auto setpoint = [&](double s, double vs, double at) {
+    j = segment(s, j);
+    RobotState sp = plan[j];
+    const double seg = S[j + 1] - S[j];
+    if (seg > 1e-6) {
+      const double f = std::clamp((s - S[j]) / seg, 0.0, 1.0);
+      sp.pos = plan[j].pos + f * (plan[j + 1].pos - plan[j].pos);
+      tangent = (plan[j + 1].pos - plan[j].pos).head<2>() / seg;
+    }
+    const Eigen::Vector2d normal(-tangent.y(), tangent.x());
+    const double vp = plan[j].vel.head<2>().norm();
+    sp.dyaw = vp > 0.05 ? plan[j].dyaw * vs / vp : 0.0;
+    const Eigen::Vector2d acc = at * tangent + sp.dyaw * vs * normal;
+    sp.vel << vs * tangent.x(), vs * tangent.y(), 0.0;
+    sp.accel << acc.x(), acc.y(), 0.0;
+    sp.jerk.setZero();
+    return sp;
+  };
+
+  // Setpoints every dc: within each grid step the acceleration is constant
+  double t_cell = 0.0, t_next = 0.0;
+  for (int i = 0; i < m; ++i) {
+    const double dsi = sg[i + 1] - sg[i];
+    if (dsi <= 0.0) continue;
+    const double va = v[i], vb = v[i + 1];
+    const double a = (vb * vb - va * va) / (2.0 * dsi);
+    if (va + vb < 1e-9) break;
+    const double dt = 2.0 * dsi / (va + vb);
+    while (t_next < t_cell + dt) {
+      const double tau = t_next - t_cell;
+      out.push_back(setpoint(sg[i] + va * tau + 0.5 * a * tau * tau, va + a * tau, a));
+      t_next += par_.dc;
+    }
+    t_cell += dt;
+  }
+  RobotState last = setpoint(s_max, 0.0, 0.0);
+  last.dyaw = 0.0;
+  out.push_back(last);
+  return out;
+}
+
 void SANDO::startArcMove(const RobotState& st, int dir, double kappa, double S, double v_peak) {
   ArcMove arc = arcMoveFrom(st, par_.a_max, par_.v_max);
   if (v_peak > 0.0) arc.v_peak_max = std::min(arc.v_peak_max, v_peak);
@@ -1742,6 +2142,9 @@ void SANDO::startArcMove(const RobotState& st, int dir, double kappa, double S, 
   {
     std::lock_guard<std::mutex> lk(mtx_plan_);
     plan_ = moves;
+    ++plan_gen_;
+    stop_plan_active_ = false;
+    stops_at_move_start_ = plan_check_stops_;
   }
   evasion_active_ = true;
 }
@@ -1787,6 +2190,7 @@ void SANDO::applyFrameReset() {
     std::lock_guard<std::mutex> lk(mtx_plan_);
     plan_.clear();
     plan_.push_back(stop);
+    ++plan_gen_;
   }
   setA(stop);
   setG(stop);
@@ -1804,6 +2208,7 @@ void SANDO::applyFrameReset() {
     backout_pending_ = false;
   }
   evasion_active_ = backout_active_ = false;
+  stop_plan_active_ = plan_conflict_ = false;
   changeDroneStatus(DroneStatus::GOAL_REACHED);
   frame_hold_ = false;
   std::cout << bold << yellow << "[frame] New world-frame origin: plan dropped, stopped at ("
@@ -1846,6 +2251,7 @@ void SANDO::processBackoutRequest(double current_time) {
         std::lock_guard<std::mutex> lk(mtx_plan_);
         plan_.clear();
         plan_.push_back(stop);
+        ++plan_gen_;
       }
       evasion_active_ = backout_active_ = false;
       setBackoutStatus("BACKOUT CANCELLED");
@@ -2144,8 +2550,22 @@ bool SANDO::appendToPlan() {
   if (par_.debug_verbose)
     std::cout << "goal_setpoints_.size(): " << goal_setpoints_.size() << std::endl;
 
+  // Ackermann: headings on the new setpoints, and the plan check (a trajectory that would run
+  // into an obstacle the vehicle could only stop for is not driven)
+  if (par_.isAckermann()) {
+    annotateAckermannHeadings(goal_setpoints_);
+    if (newPlanBlocked()) return false;
+  }
+
   // mutex lock
   mtx_plan_.lock();
+
+  // Ackermann: the plan was replaced since A was taken from it (a plan-check stop, a back-out, a
+  // new goal): this trajectory starts from a state that is no longer on it
+  if (par_.isAckermann() && plan_gen_ != plan_gen_at_A_) {
+    mtx_plan_.unlock();
+    return false;
+  }
 
   // get the size of the plan and plan_safe_paths
   int plan_size = plan_.size();
@@ -2161,8 +2581,9 @@ bool SANDO::appendToPlan() {
           // we can use this plan
   {
     plan_.erase(plan_.end() - k_value_, plan_.end());
-    if (par_.isAckermann()) annotateAckermannHeadings(goal_setpoints_);
     plan_.insert(plan_.end(), goal_setpoints_.begin(), goal_setpoints_.end());
+    ++plan_gen_;
+    stop_plan_active_ = false;
   }
 
   // mutex unlock
@@ -2385,6 +2806,7 @@ void SANDO::updateState(RobotState data) {
     mtx_plan_.lock();
     plan_.clear();
     plan_.push_back(tmp);
+    ++plan_gen_;
     mtx_plan_.unlock();
 
     // Update Point A
@@ -2426,20 +2848,19 @@ bool SANDO::getNextGoal(RobotState& next_goal) {
   // Pop the front of the plan
   next_goal.setZero();
 
-  // If the plan is empty, return false
-  mtx_plan_.lock();  // Lock the mutex
-  auto local_plan = plan_;
-  mtx_plan_.unlock();  // Unlock the mutex
+  // Take the front, and pop it if there's more than one goal setpoint, in one critical section
+  // (another thread may replace the plan meanwhile: the Ackermann plan check, a back-out); if the
+  // plan is empty, return false
+  std::deque<RobotState> local_plan;
+  {
+    std::lock_guard<std::mutex> lk(mtx_plan_);
+    if (plan_.empty()) return false;
+    local_plan = plan_;
+    if (plan_.size() > 1) plan_.pop_front();
+  }
 
   // Get the next goal
   next_goal = local_plan.front();
-
-  // If there's more than one goal setpoint, pop the front
-  if (local_plan.size() > 1) {
-    mtx_plan_.lock();
-    plan_.pop_front();
-    mtx_plan_.unlock();
-  }
 
   // ---- Yaw computation (BEFORE frame transform — everything in global frame) ----
   if (par_.isAckermann()) {
@@ -2709,6 +3130,7 @@ void SANDO::setTerminalGoalLocked(const RobotState& term_goal) {
     mtx_plan_.lock();
     plan_.clear();
     plan_.push_back(tmp);
+    ++plan_gen_;
     mtx_plan_.unlock();
 
     setA(tmp);
@@ -2815,6 +3237,7 @@ void SANDO::updateMapPtr(
     const pcl::PointCloud<pcl::PointXYZ>::ConstPtr& pclptr_unk_in) {
   const auto pclptr_map = toPlanningBand(pclptr_map_in);
   const auto pclptr_unk = toPlanningBand(pclptr_unk_in);
+  if (par_.ackermann_plan_check_topic.empty()) updatePlanCheckGrid(pclptr_map_in);
 
   // 1) Atomically store the incoming clouds
   {
@@ -2931,6 +3354,7 @@ void SANDO::updateOccupancyMapPtr(const pcl::PointCloud<pcl::PointXYZ>::ConstPtr
     std::lock_guard<std::mutex> lk(mtx_pclptr_map_);
     pclptr_map_ = toPlanningBand(pclptr_map);
   }
+  if (par_.ackermann_plan_check_topic.empty()) updatePlanCheckGrid(pclptr_map);
 
   if (!hgp_manager_.isMapInitialized()) {
     updateOccupancyMap(0.0);

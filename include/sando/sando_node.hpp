@@ -226,6 +226,7 @@ class SANDO_NODE : public rclcpp::Node {
 
   // Timers for callback
   rclcpp::TimerBase::SharedPtr timer_replanning_;
+  rclcpp::TimerBase::SharedPtr timer_plan_check_;
   rclcpp::TimerBase::SharedPtr timer_goal_;
   rclcpp::TimerBase::SharedPtr timer_update_tmap_;
   rclcpp::TimerBase::SharedPtr timer_goal_reached_check_;
@@ -278,6 +279,7 @@ class SANDO_NODE : public rclcpp::Node {
   rclcpp::CallbackGroup::SharedPtr cb_group_re_9_;
   rclcpp::CallbackGroup::SharedPtr cb_group_map_;
   rclcpp::CallbackGroup::SharedPtr cb_group_replan_;
+  rclcpp::CallbackGroup::SharedPtr cb_group_plan_check_;  // Ackermann plan check (own thread)
   rclcpp::CallbackGroup::SharedPtr cb_group_goal_;
 
   // Publishers
@@ -329,6 +331,7 @@ class SANDO_NODE : public rclcpp::Node {
   rclcpp::Subscription<dynus_interfaces::msg::State>::SharedPtr sub_state_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr sub_terminal_goal_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_fake_sim_occupancy_map_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_plan_check_obstacles_;
 
   // Time synchronizer
   message_filters::Subscriber<sensor_msgs::msg::PointCloud2> occup_grid_sub_;

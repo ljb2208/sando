@@ -410,7 +410,9 @@ within a cell; more beyond 6 m, where noisy returns spread more), slopes over `s
 rough ground, and missing ground: a cell with no returns that beams crossed well below the ground
 around it (a hole, ditch or drop-off), with the free cells within `hole_margin` 0.4 m of missing
 ground blocked too. It lets the car drive gentle slopes and under overhangs higher than
-`clearance_height`. Blocked cells go to SANDO on `occupancy_grid` as columns of points in its band.
+`clearance_height`. Blocked cells go to SANDO on `occupancy_grid` as columns of points in its band,
+and the hazards it saw (classes 1-4 below, without unseen ground or the margin round it) on
+`obstacle_grid` for SANDO's plan check.
 Unknown cells within `unknown_block_radius` 5 m of the car are blocked too, and stay so until seen;
 the others go on `unknown_grid` (5-10 m away; none beyond 15 m). Each cell's height and class are on
 `terrain` (`/NX01/terrain`; intensity 0 free, 1 step, 2 slope, 3 rough, 4 no ground or within
@@ -461,13 +463,34 @@ holds the vehicle when the origin changes, drops its plan and goal at the first 
 frame, and plans again from there when a goal arrives (`waypoint_follower` sends it, converted with
 the new origin).
 
+*Plan check* (`ackermann_plan_check`, `config/sando_ackermann.yaml`): SANDO checks a trajectory
+against the map only when it makes it, and near the goal it stops replanning, so an obstacle that
+appeared on the plan later (a person stepping out, a wall seen late) used to be driven into: a box
+appearing 2.1 m ahead at 2 m/s in simulation, a wall appearing 3 m ahead. Now a 20 Hz check, beside
+the replanning, tests the plan being driven against every new map with the car's footprint (a point
+must be 0.1 m inside the body; points it already touches at the start are ignored, so it can move
+away). An obstacle within the braking distance at `a_max`, plus 1 s of speed, plus the clearance
+kept (3.5 m of path at 2 m/s) stops the car along its own path, its front 0.3 m before the obstacle,
+braking at up to 3 m/s^2 (`ackermann_stop_decel_max`: no more than the car can brake; `fake_sim`
+brakes at `a_max` at most) and slower in curves; further
+away it replans, also near the goal; and a new trajectory the check would stop is not driven. With
+the terrain map it checks against `obstacle_grid`, the hazards the map saw: unseen ground near the
+car, which the map also blocks, is left to the planner (it creeps into it, as before, and sees it).
+In simulation (the car following SANDO's setpoints exactly) the car now stops for the box and goes
+round it, never closer than 0.17-0.48 m (in 8 of 9 runs; in the other it stopped in front of it and
+needed a back-out); the obstacle reached SANDO's map 0.12-0.22 s after it appeared and braking
+started 0.03-0.09 s later, so at 2 m/s it needs about 1.3 m to stop (0.3 s to react, then braking at
+3 m/s^2), plus the 0.3 m it keeps. A car stopped
+by a hazard it cannot plan round stays stopped: the mission manager's stall recovery backs it out
+(a back-out the check cuts short reports `BACKOUT STOPPED`). The check reacts to the map, so it is
+only as quick as the map: an obstacle the lidar sees late, or a thin one (a single 6 cm stake is
+blocked, but only once the terrain map has it), is still a risk, and speed should suit the range.
+
 Limitations: in the terrain map simulations SANDO let the footprint about 0.3 m into cells
 published as blocked (hence `hole_margin`), and with earlier versions of the map, when the goal
 could not be reached, it drove through blocked cells: onto a platform kerbed all round to a goal on
 it, and across a trench spanning its way after looking for a way round for 20-30 s (with the final
-map it did neither, in 3 runs each). It also does not re-check its plan when an obstacle appears in
-space it had seen free (a wall appearing 3 m ahead was driven through; the obstacle tracker is off
-on the car). The local corridors still inflate obstacles by a circle around the rover
+map it did neither, in 3 runs each). The local corridors still inflate obstacles by a circle around the rover
 (`drone_bbox`), so gaps the footprint fits through can still be too narrow for a trajectory; and
 `obst_max_vel` matters more than for the drone: below the obstacles' real speed the corridors can
 let fast obstacles graze the rover, above it a slow rover often finds no plan in dense traffic (see

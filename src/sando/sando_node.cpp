@@ -61,6 +61,8 @@ SANDO_NODE::SANDO_NODE() : Node("sando_node") {
   this->cb_group_map_ = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
   this->cb_group_replan_ =
       this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  this->cb_group_plan_check_ =
+      this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   this->cb_group_goal_ = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
 
   // Options for callback group
@@ -163,6 +165,30 @@ SANDO_NODE::SANDO_NODE() : Node("sando_node") {
   // Timer for callback
   timer_replanning_ = this->create_wall_timer(
       10ms, std::bind(&SANDO_NODE::replanCallback, this), this->cb_group_replan_);
+  // Ackermann: the plan being driven against each new map, beside the replanning (which can be
+  // busy in a solve for a second or more)
+  if (par_.isAckermann() && par_.ackermann_plan_check && !par_.ackermann_plan_check_topic.empty()) {
+    // The obstacles to check the plan against (a mapper's hazards, without the unseen ground it
+    // also blocks for the planner)
+    rclcpp::SubscriptionOptions options_check;  // (one cloud at a time, in order)
+    options_check.callback_group = this->cb_group_plan_check_;
+    sub_plan_check_obstacles_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
+        par_.ackermann_plan_check_topic, rclcpp::SensorDataQoS(),
+        [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
+          if (!sando_ptr_) return;
+          pcl::PointCloud<pcl::PointXYZ>::Ptr pc(new pcl::PointCloud<pcl::PointXYZ>());
+          pcl::fromROSMsg(*msg, *pc);
+          sando_ptr_->updatePlanCheckGrid(pc);
+        },
+        options_check);
+  }
+  if (par_.isAckermann() && par_.ackermann_plan_check)
+    timer_plan_check_ = this->create_wall_timer(
+        50ms,
+        [this]() {
+          if (sando_ptr_) sando_ptr_->checkPlanAgainstMap();
+        },
+        this->cb_group_plan_check_);
   timer_goal_ = this->create_wall_timer(
       std::chrono::duration<double>(par_.dc), std::bind(&SANDO_NODE::publishGoal, this),
       this->cb_group_goal_);
@@ -313,6 +339,13 @@ void SANDO_NODE::declareParameters() {
   this->declare_parameter("ackermann_backout_clearance", 0.2);
   this->declare_parameter("ackermann_evasion_horizon", 3.0);
   this->declare_parameter("ackermann_evasion_margin", 0.3);
+  this->declare_parameter("ackermann_plan_check", true);
+  this->declare_parameter("ackermann_plan_check_margin", -0.1);
+  this->declare_parameter("ackermann_plan_check_lead", 1.0);
+  this->declare_parameter("ackermann_stop_clearance", 0.3);
+  this->declare_parameter("ackermann_stop_decel_max", 3.0);
+  this->declare_parameter("ackermann_plan_check_topic", "");
+  this->declare_parameter("ackermann_plan_check_corner_cells", 0.0);
   this->declare_parameter("provide_goal_in_global_frame", false);
   this->declare_parameter("state_already_in_global_frame", false);
   this->declare_parameter("use_hardware", false);
@@ -537,6 +570,27 @@ void SANDO_NODE::setParameters() {
       this->get_parameter("ackermann_backout_without_map").as_bool();
   par_.ackermann_evasion_horizon = this->get_parameter("ackermann_evasion_horizon").as_double();
   par_.ackermann_evasion_margin = this->get_parameter("ackermann_evasion_margin").as_double();
+  par_.ackermann_plan_check = this->get_parameter("ackermann_plan_check").as_bool();
+  par_.ackermann_plan_check_margin = this->get_parameter("ackermann_plan_check_margin").as_double();
+  par_.ackermann_plan_check_lead = this->get_parameter("ackermann_plan_check_lead").as_double();
+  par_.ackermann_stop_clearance = this->get_parameter("ackermann_stop_clearance").as_double();
+  par_.ackermann_stop_decel_max = this->get_parameter("ackermann_stop_decel_max").as_double();
+  par_.ackermann_plan_check_topic = this->get_parameter("ackermann_plan_check_topic").as_string();
+  par_.ackermann_plan_check_corner_cells =
+      this->get_parameter("ackermann_plan_check_corner_cells").as_double();
+  if (par_.isAckermann() && par_.ackermann_plan_check &&
+      ((par_.ackermann_footprint.size() == 2 &&
+        !(par_.ackermann_plan_check_margin >
+          -0.5 * std::min(par_.ackermann_footprint[0], par_.ackermann_footprint[1]))) ||
+       !(par_.ackermann_plan_check_lead >= 0.0) || !(par_.ackermann_stop_clearance >= 0.0) ||
+       !(par_.ackermann_stop_decel_max > 0.0))) {
+    RCLCPP_ERROR(
+        this->get_logger(),
+        "ackermann_plan_check_margin must leave some footprint, ackermann_plan_check_lead and "
+        "ackermann_stop_clearance must be >= 0 and ackermann_stop_decel_max > 0");
+    rclcpp::shutdown();
+    return;
+  }
   if (par_.isAckermann() &&
       (par_.ackermann_global_planner != "hybrid_astar" && par_.ackermann_global_planner != "hgp")) {
     RCLCPP_ERROR(this->get_logger(), "ackermann_global_planner must be 'hybrid_astar' or 'hgp'");
