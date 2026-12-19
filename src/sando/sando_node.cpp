@@ -22,6 +22,20 @@ const std::vector<std::string> kLiveParameters = {
 
 // ----------------------------------------------------------------------------
 
+namespace {
+// A PointCloud2 as a PCL cloud. pcl::fromROSMsg indexes data[0] even when the cloud is empty (an
+// obstacle map with nothing in it): undefined behaviour, caught by bounds-checked builds
+pcl::PointCloud<pcl::PointXYZ>::Ptr toPcl(const sensor_msgs::msg::PointCloud2& msg) {
+  pcl::PointCloud<pcl::PointXYZ>::Ptr pc(new pcl::PointCloud<pcl::PointXYZ>());
+  if (msg.data.empty() || msg.width * msg.height == 0) {
+    pcl_conversions::toPCL(msg.header, pc->header);
+    return pc;
+  }
+  pcl::fromROSMsg(msg, *pc);
+  return pc;
+}
+}  // namespace
+
 SANDO_NODE::SANDO_NODE() : Node("sando_node") {
   // Get id from ns
   ns_ = this->get_namespace();
@@ -63,6 +77,7 @@ SANDO_NODE::SANDO_NODE() : Node("sando_node") {
       this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   this->cb_group_plan_check_ =
       this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+  this->cb_group_state_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
   this->cb_group_goal_ = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
 
   // Options for callback group
@@ -155,9 +170,13 @@ SANDO_NODE::SANDO_NODE() : Node("sando_node") {
   sub_predicted_traj_ = this->create_subscription<dynus_interfaces::msg::DynTraj>(
       "predicted_trajs", critical_qos,
       std::bind(&SANDO_NODE::trajCallback, this, std::placeholders::_1), options_re_1);
+  // State messages one at a time and in order (stateCallback keeps the actual-trajectory history,
+  // an unlocked vector, and applies them in turn: two at once under load corrupted the heap)
+  rclcpp::SubscriptionOptions options_state;
+  options_state.callback_group = this->cb_group_state_;
   sub_state_ = this->create_subscription<dynus_interfaces::msg::State>(
       "state", critical_qos, std::bind(&SANDO_NODE::stateCallback, this, std::placeholders::_1),
-      options_re_1);
+      options_state);
   sub_terminal_goal_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
       "term_goal", critical_qos,
       std::bind(&SANDO_NODE::terminalGoalCallback, this, std::placeholders::_1));
@@ -176,9 +195,7 @@ SANDO_NODE::SANDO_NODE() : Node("sando_node") {
         par_.ackermann_plan_check_topic, rclcpp::SensorDataQoS(),
         [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
           if (!sando_ptr_) return;
-          pcl::PointCloud<pcl::PointXYZ>::Ptr pc(new pcl::PointCloud<pcl::PointXYZ>());
-          pcl::fromROSMsg(*msg, *pc);
-          sando_ptr_->updatePlanCheckGrid(pc);
+          sando_ptr_->updatePlanCheckGrid(toPcl(*msg));
         },
         options_check);
   }
@@ -1678,6 +1695,7 @@ void SANDO_NODE::recordData(bool result) {
       local_traj_computation_time_, safe_paths_time_, safety_check_time_, yaw_sequence_time_,
       yaw_fitting_time_, 0.0, 0.0, 0.0, 0.0);
 
+  std::lock_guard<std::mutex> lk(mtx_benchmark_);  // (logData reads it from another thread)
   global_path_benchmark_.push_back(data);
 }
 
@@ -1692,6 +1710,7 @@ void SANDO_NODE::logData() {
                 "[ms],Safety Check Time [ms],Yaw Sequence Time [ms],Yaw Fitting Time [ms]\n";
 
     // Data
+    std::lock_guard<std::mutex> lk(mtx_benchmark_);
     for (const auto& row : global_path_benchmark_) {
       log_file << par_.global_planner << "," << std::get<0>(row) << "," << std::get<1>(row) << ","
                << std::get<2>(row) * 1000.0 << "," << std::get<3>(row) << "," << std::get<4>(row)
@@ -2170,15 +2189,19 @@ BUILD_OCC_MSG:
       sensor_msgs::msg::PointField::FLOAT32, "z", 1, sensor_msgs::msg::PointField::FLOAT32);
   modifier.resize(pts.size());
 
-  sensor_msgs::PointCloud2Iterator<float> iter_x(msg, "x");
-  sensor_msgs::PointCloud2Iterator<float> iter_y(msg, "y");
-  sensor_msgs::PointCloud2Iterator<float> iter_z(msg, "z");
+  // (no iterators over an empty cloud: they take its data's front(), which is undefined there; the
+  // empty cloud is still published, to clear the display)
+  if (!pts.empty()) {
+    sensor_msgs::PointCloud2Iterator<float> iter_x(msg, "x");
+    sensor_msgs::PointCloud2Iterator<float> iter_y(msg, "y");
+    sensor_msgs::PointCloud2Iterator<float> iter_z(msg, "z");
 
-  for (size_t k = 0; k < pts.size(); ++k, ++iter_x, ++iter_y, ++iter_z) {
-    const auto& p = pts[k];
-    *iter_x = static_cast<float>(p(0));
-    *iter_y = static_cast<float>(p(1));
-    *iter_z = static_cast<float>(p(2));
+    for (size_t k = 0; k < pts.size(); ++k, ++iter_x, ++iter_y, ++iter_z) {
+      const auto& p = pts[k];
+      *iter_x = static_cast<float>(p(0));
+      *iter_y = static_cast<float>(p(1));
+      *iter_z = static_cast<float>(p(2));
+    }
   }
 
   pub_occupied_cloud_->publish(msg);
@@ -2411,11 +2434,8 @@ void SANDO_NODE::mapCallback(
     const sensor_msgs::msg::PointCloud2::ConstPtr& map_msg,
     const sensor_msgs::msg::PointCloud2::ConstPtr& unk_msg) {
   // use PCL’s own Ptr (boost::shared_ptr)
-  pcl::PointCloud<pcl::PointXYZ>::Ptr map_pc(new pcl::PointCloud<pcl::PointXYZ>());
-  pcl::fromROSMsg(*map_msg, *map_pc);
-
-  pcl::PointCloud<pcl::PointXYZ>::Ptr unk_pc(new pcl::PointCloud<pcl::PointXYZ>());
-  pcl::fromROSMsg(*unk_msg, *unk_pc);
+  pcl::PointCloud<pcl::PointXYZ>::Ptr map_pc = toPcl(*map_msg);
+  pcl::PointCloud<pcl::PointXYZ>::Ptr unk_pc = toPcl(*unk_msg);
 
   sando_ptr_->updateMapPtr(map_pc, unk_pc);
 }
@@ -2424,8 +2444,7 @@ void SANDO_NODE::mapCallback(
 
 void SANDO_NODE::occupancyMapCallback(const sensor_msgs::msg::PointCloud2::ConstPtr& map_msg) {
   // use PCL’s own Ptr (boost::shared_ptr)
-  pcl::PointCloud<pcl::PointXYZ>::Ptr map_pc(new pcl::PointCloud<pcl::PointXYZ>());
-  pcl::fromROSMsg(*map_msg, *map_pc);
+  pcl::PointCloud<pcl::PointXYZ>::Ptr map_pc = toPcl(*map_msg);
 
   sando_ptr_->updateOccupancyMapPtr(map_pc);
 

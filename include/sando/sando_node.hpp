@@ -280,6 +280,7 @@ class SANDO_NODE : public rclcpp::Node {
   rclcpp::CallbackGroup::SharedPtr cb_group_map_;
   rclcpp::CallbackGroup::SharedPtr cb_group_replan_;
   rclcpp::CallbackGroup::SharedPtr cb_group_plan_check_;  // Ackermann plan check (own thread)
+  rclcpp::CallbackGroup::SharedPtr cb_group_state_;       // state messages, one at a time
   rclcpp::CallbackGroup::SharedPtr cb_group_goal_;
 
   // Publishers
@@ -383,6 +384,7 @@ class SANDO_NODE : public rclcpp::Node {
       double   // Recover path time in HGP
       >>
       global_path_benchmark_;  // only for benchmarking
+  std::mutex mtx_benchmark_;   // guards global_path_benchmark_ (replan thread vs logData)
 
   // debug
   double replan_last_time_called_ = 0.0;
