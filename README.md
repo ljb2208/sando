@@ -385,31 +385,89 @@ refused unless `ackermann_backout_without_map`. AutoRally's `mission_manager` us
 
 ```bash
 ros2 launch sando onboard_sando.launch.py vehicle:=ackermann state_odom_topic:=/pose waypoints:=true \
-    lidar_topic:=/cloud_registered_body base_link_height:=0.15 ackermann_wheelbase:=0.57785
+    lidar_topic:=/cloud_registered_body terrain_map:=true lidar_odom_topic:=/Odometry \
+    base_link_height:=0.15 ackermann_wheelbase:=0.57785
 ```
 
 Without `lidar_topic` SANDO plans in an empty map (`sim_env` `rviz_only`) and `map` → `odom` is the
-identity. With it, `global_mapper_ros` (`rover_global_mapper.yaml`) builds the map from the cloud
-(`sim_env` `hardware`), and `convert_odom_to_state` publishes `map` → `odom` as a vertical shift
-that keeps `base_link` `base_link_height` above `map`'s z = 0 (the state is given in `map` at that
-height). The estimator's height follows GPS altitude and the terrain, while SANDO's band
-(`z_min`..`z_max`) and the mapper's ground cut-off are heights above the ground, so this keeps
-obstacles in the band anywhere. The cloud must be `sensor_msgs/PointCloud2` in `lidar_frame`
-(default `body`: FAST-LIO2's de-skewed scan, already without returns closer than its `blind`
-range). `base_link` → `body` comes from the state estimator (`LioX`..`LioYaw`); for another frame,
-`lidar_mount` (`x y z roll pitch yaw` in `base_link`, which is the IMU) publishes it, e.g.
-`lidar_topic:=/livox/lidar lidar_frame:=livox_frame lidar_mount:="0 0 0.3 0 0 0"` with the raw
-driver at `xfer_format` 0. Measure `base_link_height` and the lidar's pose on the car: an error of a
-few centimetres moves the ground towards the band. The map is 2.5-D: ground rising ahead of the car
-(a slope, a kerb) by more than `z_min` shows as an obstacle. When the geodetic origin on
-`/local_origin` changes (the AutoRally estimator restarted and picked a new ENU origin), `map` has
-moved under the map, so `global_mapper_ros` (`origin_topic`) clears it and builds it again from the
-next scans (it skips scans until TF is in the new frame); SANDO drops obstacles once the map it
-receives is empty. SANDO itself (`origin_topic`, set on a real vehicle) holds the vehicle when the
-origin changes, drops its plan and goal at the first state in the new frame, and plans again from
-there when a goal arrives (`waypoint_follower` sends it, converted with the new origin).
+identity. With it, a mapper builds SANDO's map from the cloud (`sim_env` `hardware`), and
+`convert_odom_to_state` publishes `map` → `odom` as a vertical shift that keeps `base_link`
+`base_link_height` above `map`'s z = 0 (the state is given in `map` at that height): the
+estimator's height follows GPS altitude and the terrain, while SANDO's band (`z_min`..`z_max`) is
+heights above the ground. The cloud must be `sensor_msgs/PointCloud2` in `lidar_frame` (default
+`body`: FAST-LIO2's de-skewed scan, already without returns closer than its `blind` range).
+`base_link` → `body` comes from the state estimator (`LioX`..`LioYaw`, in radians, set in
+AutoRally's `ar_onboard_launch.py`); for another frame, `lidar_mount` (`x y z roll pitch yaw` in
+`base_link`, which is the IMU) publishes it, e.g. `lidar_topic:=/livox/lidar lidar_frame:=livox_frame
+lidar_mount:="0 0 0.3 0 0 0"` with the raw driver at `xfer_format` 0. Measure `base_link_height`
+and the lidar's pose on the car.
 
-Limitations: the local corridors still inflate obstacles by a circle around the rover
+*Traversability map* (`terrain_map:=true`, as above; AutoRally's `car_autonomy_launch.py` sets it):
+`global_mapper_ros`'s `terrain_mapper_node` (`cfg/terrain_mapper.yaml`, where every threshold is
+described) keeps a 2.5-D grid of the terrain in `odom` (0.2 m cells in a 40 m square around the car)
+and judges each cell within 15 m. It blocks steps (`step_max` 0.12 m between neighbouring cells, or
+within a cell; more beyond 6 m, where noisy returns spread more), slopes over `slope_max_deg` 20,
+rough ground, and missing ground: a cell with no returns that beams crossed well below the ground
+around it (a hole, ditch or drop-off), with the free cells within `hole_margin` 0.4 m of missing
+ground blocked too. It lets the car drive gentle slopes and under overhangs higher than
+`clearance_height`. Blocked cells go to SANDO on `occupancy_grid` as columns of points in its band.
+Unknown cells within `unknown_block_radius` 5 m of the car are blocked too, and stay so until seen;
+the others go on `unknown_grid` (5-10 m away; none beyond 15 m). Each cell's height and class are on
+`terrain` (`/NX01/terrain`; intensity 0 free, 1 step, 2 slope, 3 rough, 4 no ground or within
+`hole_margin` of missing ground, 5 unknown, 6 unknown near the car; for a cell without returns the
+height is the lowest beam that crossed it). Cell heights follow the last 2 s of returns; a person
+who walks away is cleared, back to the ground seen before. The map is re-registered vertically every
+scan (by the median change in height of the cells seen again), so the estimator's height drifting or
+jumping with GPS altitude does not make false steps. With `lidar_odom_topic` (`/Odometry`, set by
+`car_autonomy_launch.py`) the map is carried into a new ENU origin with the car's motion meanwhile.
+
+What a lidar cannot see is assumed or blocked, and that decides where the car can go:
+- At start the ground nearer than the lidar's lowest beam reaches is assumed flat (the Mid-360's
+  lowest beam is 7 deg below its horizon: about 4.5 m around a level lidar 0.5 m up, 2 m with it
+  tilted down 11.5 deg), so start the car on open ground with no hole or low obstacle that close.
+- When the car is pitched up a slope steeper than that beam (or less steep onto a plateau), the
+  ground ahead stays unknown and the car stops below the crest. Tilting the lidar down (`LioPitch`
+  about 0.17-0.26 rad, in AutoRally's `ar_onboard_launch.py`) lets it see over, but then it sees no
+  ground behind the car: at start it can reverse only into the 2 m assumed around it.
+- The shadow behind a small down-step (up to `shadow_max` 0.6 m, the far side up to `step_max`
+  below the near side's gradient) is taken as ground; a trench that narrow, seen only at grazing
+  angles, looks the same.
+
+In simulation (a ray-cast Mid-360 0.5 m up, the car following SANDO's setpoints): it climbs a 12 deg
+ramp onto a plateau with the lidar tilted down 11.5 deg (with a level lidar, a 5 deg ramp only in
+some runs), drives around a 1 m deep ditch (the footprint at most 0.04 m over its edge) and around a
+pothole on a 5 % downhill, stops before trenches 0.4 m and 1 m wide across its way, drives over a
+5 cm down-step, blocks a 0.2 m kerb, a 30 deg slope and a 6 cm stake (a wheel-sized hole stays
+unknown, never free), passes under a slab 1.3 m up, clears a person who walks away within 2 s (also
+one walking across 1.5 m in front, where the lidar never sees the ground), keeps flat ground clear
+while the estimator's height drifts 0.15 m and jumps 0.25 m and 1.2 m, and carries the map into a
+new origin after the car rolled 1 m during the restart. At about 20 000 returns per scan it takes
+16-24 ms per scan. The voxel map, in the same scenes, stopped 4 m before the ramp and did not move
+towards the ditch.
+
+*Voxel map* (`terrain_map:=false`): `global_mapper_ros` (`rover_global_mapper.yaml`) keeps a 3-D
+voxel grid in `map` and publishes occupied voxels above its ground cut-off: ground rising ahead of
+the car (a slope, a kerb) by more than `z_min` shows as an obstacle, and holes and drop-offs look
+free. On FAST-LIO2's scan (returns only: beams into the sky are dropped) it also leaves most of the
+band above the lidar's height unknown in open ground, where SANDO does not plan.
+
+When the geodetic origin on `/local_origin` changes (the AutoRally estimator restarted and picked a
+new ENU origin), the voxel map is cleared and built again from the next scans (it skips scans until
+TF is in the new frame; SANDO drops obstacles once the map it receives is empty); the terrain map is
+carried into the new frame by the car's last pose in the old frame and first in the new one, moved
+on by its motion meanwhile from `lidar_odom_topic` (without it, the map within 6 m of the car is not
+carried over). SANDO itself (`origin_topic`, set on a real vehicle)
+holds the vehicle when the origin changes, drops its plan and goal at the first state in the new
+frame, and plans again from there when a goal arrives (`waypoint_follower` sends it, converted with
+the new origin).
+
+Limitations: in the terrain map simulations SANDO let the footprint about 0.3 m into cells
+published as blocked (hence `hole_margin`), and with earlier versions of the map, when the goal
+could not be reached, it drove through blocked cells: onto a platform kerbed all round to a goal on
+it, and across a trench spanning its way after looking for a way round for 20-30 s (with the final
+map it did neither, in 3 runs each). It also does not re-check its plan when an obstacle appears in
+space it had seen free (a wall appearing 3 m ahead was driven through; the obstacle tracker is off
+on the car). The local corridors still inflate obstacles by a circle around the rover
 (`drone_bbox`), so gaps the footprint fits through can still be too narrow for a trajectory; and
 `obst_max_vel` matters more than for the drone: below the obstacles' real speed the corridors can
 let fast obstacles graze the rover, above it a slow rover often finds no plan in dense traffic (see

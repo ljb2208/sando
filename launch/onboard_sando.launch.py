@@ -98,9 +98,10 @@ def generate_launch_description():
         default_value="",
         description="With state_odom_topic: the vehicle's lidar as sensor_msgs/PointCloud2, e.g. "
         "FAST-LIO2's /cloud_registered_body (AutoRally ar_onboard_launch.py lio:=true), or "
-        "/livox/lidar from livox_ros_driver2 with xfer_format 0. Starts global_mapper_ros "
-        "(rover_global_mapper.yaml) feeding SANDO's map (sim_env hardware), and a levelled map "
-        "frame (see base_link_height). Empty: no map",
+        "/livox/lidar from livox_ros_driver2 with xfer_format 0. Starts a mapper feeding SANDO's "
+        "map (sim_env hardware: the voxel map, rover_global_mapper.yaml, or with terrain_map the "
+        "traversability map, terrain_mapper.yaml), and a levelled map frame (see "
+        "base_link_height). Empty: no map",
     )
     lidar_frame_arg = DeclareLaunchArgument(
         "lidar_frame", default_value="body",
@@ -117,6 +118,20 @@ def generate_launch_description():
         description="[m] height of base_link (the estimator's IMU position) above the ground. With "
         "lidar_topic, map is odom shifted vertically to keep base_link this high, so obstacle "
         "heights are relative to the ground under the car (SANDO's z_min..z_max band)",
+    )
+    terrain_map_arg = DeclareLaunchArgument(
+        "terrain_map", default_value="false",
+        description="With lidar_topic: map the lidar with global_mapper_ros terrain_mapper_node "
+        "(terrain_mapper.yaml), a 2.5-D traversability grid in odom that blocks steps, steep "
+        "slopes, rough ground and missing ground (holes, ditches, drop-offs) and lets the vehicle "
+        "drive gentle slopes, instead of the voxel map that blocks everything z_min above the "
+        "ground under the vehicle (rover_global_mapper.yaml)",
+    )
+    lidar_odom_topic_arg = DeclareLaunchArgument(
+        "lidar_odom_topic", default_value="",
+        description="With terrain_map: odometry that keeps running when the state estimator "
+        "restarts (FAST-LIO2's /Odometry), used to carry the terrain map into a new ENU origin "
+        "with the vehicle's motion meanwhile. Empty: the map near the vehicle is not carried over",
     )
     use_benchmark_arg = DeclareLaunchArgument(
         "use_benchmark",
@@ -220,6 +235,8 @@ def generate_launch_description():
         lidar_frame = LaunchConfiguration("lidar_frame").perform(context)
         lidar_mount = LaunchConfiguration("lidar_mount").perform(context).split()
         base_link_height = float(LaunchConfiguration("base_link_height").perform(context))
+        terrain_map = convert_str_to_bool(LaunchConfiguration("terrain_map").perform(context))
+        lidar_odom_topic = LaunchConfiguration("lidar_odom_topic").perform(context)
         if lidar_mount and len(lidar_mount) != 6:
             raise RuntimeError("lidar_mount: 'x y z roll pitch yaw'")
         environment_assumption_override = LaunchConfiguration(
@@ -636,36 +653,72 @@ def generate_launch_description():
                                        "--frame-id", "base_link", "--child-frame-id", lidar_frame],
                         )
                     )
-                # Lidar -> occupancy_grid + unknown_grid (in map) for SANDO, as the Gazebo rover
-                # (run_sim.py) with rover_global_mapper.yaml; the grid follows the state
-                nodes_to_start.append(
-                    Node(
-                        package="global_mapper_ros",
-                        executable="global_mapper_node",
-                        name="global_mapper_ros",
-                        namespace=namespace,
-                        output="screen",
-                        parameters=[
-                            os.path.join(
-                                get_package_share_directory("global_mapper_ros"),
-                                "cfg",
-                                "rover_global_mapper.yaml",
-                            ),
-                            {"pose_type": "state", "global_frame": "map", "drone_frame": lidar_frame,
-                             # a new ENU origin (e.g. the AutoRally estimator restarted) moves
-                             # map under the grid: the mapper clears it
-                             "origin_topic": "/local_origin"},
-                        ],
-                        remappings=[
-                            ("depth_pointcloud_topic", lidar_topic),
-                            ("pose_topic", "state"),
-                            ("occupancy_grid_topic", "occupancy_grid"),
-                            ("unknown_grid_topic", "unknown_grid"),
-                            ("goal_topic", "mapper_goal_unused"),
-                            ("odom_topic", "mapper_odom_unused"),
-                        ],
+                if terrain_map:
+                    if parameters.get("vehicle_type") != "ackermann":
+                        raise RuntimeError("terrain_map:=true is for a ground vehicle (vehicle:=ackermann)")
+                    # Lidar -> traversability grid in odom -> occupancy_grid (cells it can't
+                    # drive, as columns in SANDO's z_min..z_max band) + unknown_grid, in map
+                    band = [round(parameters["ground_plane_z"] + 0.3 * k, 3) for k in range(-4, 5)]
+                    band = [z for z in band if parameters["z_min"] + 0.05 < z < parameters["z_max"] - 0.05]
+                    terrain_params = {
+                        "base_link_height": base_link_height,
+                        "output_z": band or [float(parameters["ground_plane_z"])],
+                        # a new ENU origin moves odom under the grid: it is carried into the new
+                        # frame (with the vehicle's motion meanwhile from lidar_odom_topic)
+                        "origin_topic": "/local_origin",
+                        "motion_topic": lidar_odom_topic,
+                    }
+                    if "ackermann_footprint" in parameters:
+                        terrain_params["footprint"] = [float(v) for v in parameters["ackermann_footprint"]]
+                    nodes_to_start.append(
+                        Node(
+                            package="global_mapper_ros",
+                            executable="terrain_mapper_node",
+                            name="terrain_mapper",
+                            namespace=namespace,
+                            output="screen",
+                            parameters=[
+                                os.path.join(
+                                    get_package_share_directory("global_mapper_ros"),
+                                    "cfg",
+                                    "terrain_mapper.yaml",
+                                ),
+                                terrain_params,
+                            ],
+                            remappings=[("cloud", lidar_topic)],
+                        )
                     )
-                )
+                else:
+                    # Lidar -> occupancy_grid + unknown_grid (in map) for SANDO, as the Gazebo
+                    # rover (run_sim.py) with rover_global_mapper.yaml; the grid follows the state
+                    nodes_to_start.append(
+                        Node(
+                            package="global_mapper_ros",
+                            executable="global_mapper_node",
+                            name="global_mapper_ros",
+                            namespace=namespace,
+                            output="screen",
+                            parameters=[
+                                os.path.join(
+                                    get_package_share_directory("global_mapper_ros"),
+                                    "cfg",
+                                    "rover_global_mapper.yaml",
+                                ),
+                                {"pose_type": "state", "global_frame": "map", "drone_frame": lidar_frame,
+                                 # a new ENU origin (e.g. the AutoRally estimator restarted) moves
+                                 # map under the grid: the mapper clears it
+                                 "origin_topic": "/local_origin"},
+                            ],
+                            remappings=[
+                                ("depth_pointcloud_topic", lidar_topic),
+                                ("pose_topic", "state"),
+                                ("occupancy_grid_topic", "occupancy_grid"),
+                                ("unknown_grid_topic", "unknown_grid"),
+                                ("goal_topic", "mapper_goal_unused"),
+                                ("odom_topic", "mapper_odom_unused"),
+                            ],
+                        )
+                    )
         elif use_hardware and use_onboard_localization:
             nodes_to_start.append(odom_to_global_state_node)
         elif use_hardware:
@@ -777,6 +830,8 @@ def generate_launch_description():
             lidar_frame_arg,
             lidar_mount_arg,
             base_link_height_arg,
+            terrain_map_arg,
+            lidar_odom_topic_arg,
             use_benchmark_arg,
             use_hardware_arg,
             use_onboard_localization_arg,
